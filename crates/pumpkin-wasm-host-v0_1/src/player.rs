@@ -2905,6 +2905,28 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
             .await
     }
 
+    async fn refresh_commands(
+        mut host: Access<'_, PluginHostState, Self>,
+        player: Resource<Player>,
+    ) -> wasmtime::Result<()> {
+        let (player, server, plugin) = {
+            let state = host.get();
+            (
+                state.get(&player)?.clone(),
+                state.server.as_ref().expect("server not available").clone(),
+                plugin_from_state(state)?,
+            )
+        };
+
+        plugin
+            .store
+            .pump_blocking(&mut host, move || {
+                let command_dispatcher = server.command_dispatcher.load();
+                player.refresh_commands(&server, &command_dispatcher);
+            })
+            .await
+    }
+
     async fn has_permission(
         mut host: Access<'_, PluginHostState, Self>,
         player: Resource<Player>,
