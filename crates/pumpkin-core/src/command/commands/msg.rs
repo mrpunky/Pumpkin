@@ -44,6 +44,13 @@ impl CommandExecutor for MsgExecutor {
             }
         } else {
             for target in &targets {
+                if context.source.output.is_console() && !context.source.silent {
+                    let outgoing = TextComponent::translate(
+                        pumpkin_data::translation::java::COMMANDS_MESSAGE_DISPLAY_OUTGOING,
+                        [target.get_display_name(), msg_text.clone()],
+                    );
+                    tracing::info!("{}", outgoing.get_text());
+                }
                 target.send_message(
                     &msg_text,
                     MSG_COMMAND_INCOMING,
@@ -78,5 +85,70 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
                 .requires(PERMISSION)
                 .redirect(Redirection::Local(msg.into())),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{command::CommandSender, data::VanillaData, server::Server};
+    use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
+    use pumpkin_util::{GameMode, math::vector3::Vector3};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn logs_console_announcements_and_outgoing_whispers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let basic = BasicConfiguration {
+            default_level_name: dir.path().join("world").to_string_lossy().into_owned(),
+            allow_nether: false,
+            allow_end: false,
+            ..Default::default()
+        };
+        let mut advanced = AdvancedConfiguration::default();
+        advanced.networking.bedrock.online_mode = false;
+        advanced.networking.bedrock.authentication.enabled = false;
+        let server = Server::new(
+            basic,
+            advanced,
+            TelemetryConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            VanillaData::default(),
+            vec![],
+        )
+        .await?;
+        let world = server.worlds.load().first().cloned().ok_or("No world")?;
+        let bot = server
+            .spawn_simulated_player(
+                &world,
+                "Alice",
+                Vector3::new(0.5, 70.0, 0.5),
+                GameMode::Survival,
+            )
+            .await?;
+        let console = CommandSender::Console.into_source(&server);
+        let player = CommandSender::Player(bot.player().clone()).into_source(&server);
+        let path = dir.path().join("commands.log");
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(std::fs::File::create(&path)?))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let dispatcher = server.command_dispatcher.load();
+            dispatcher.handle_command(&console, "say hello_from_console");
+            dispatcher.handle_command(&console, "msg Alice whisper_from_console");
+            dispatcher.handle_command(&player, "msg Alice private_whisper");
+        });
+        let log = std::fs::read_to_string(path)?;
+        assert_eq!(log.matches("[Server] hello_from_console").count(), 1);
+        assert_eq!(
+            log.matches("You whisper to Alice: whisper_from_console")
+                .count(),
+            1
+        );
+        assert!(!log.contains("private_whisper"));
+        Ok(())
     }
 }
