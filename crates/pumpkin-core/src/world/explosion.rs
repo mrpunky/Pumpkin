@@ -13,7 +13,7 @@ use pumpkin_data::{
 };
 use pumpkin_util::math::{boundingbox::BoundingBox, position::BlockPos, vector3::Vector3};
 use pumpkin_world::chunk::ChunkData;
-use rand::seq::SliceRandom;
+use rand::{RngExt, seq::SliceRandom};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -193,6 +193,7 @@ pub struct Explosion<'a> {
     large_particle: Particle,
     sound: Sound,
     from_wind_charge: bool,
+    creates_fire: bool,
 }
 
 impl<'a> Explosion<'a> {
@@ -212,7 +213,14 @@ impl<'a> Explosion<'a> {
             large_particle: Particle::ExplosionEmitter,
             sound: Sound::EntityGenericExplode,
             from_wind_charge: false,
+            creates_fire: false,
         }
+    }
+
+    #[must_use]
+    pub const fn with_fire(mut self) -> Self {
+        self.creates_fire = true;
+        self
     }
 
     #[must_use]
@@ -425,7 +433,8 @@ impl<'a> Explosion<'a> {
 
                         let (_fluid, fluid_state) = Fluid::fluid_state_of(state_id);
 
-                        if !state.is_air() || !fluid_state.is_empty {
+                        // Fire can also start in air the ray passed through before any blocks broke.
+                        if self.creates_fire || !state.is_air() || !fluid_state.is_empty {
                             let protects_rail = self.protects_rail(world, &block_pos, block);
                             let resistance = if protects_rail {
                                 Some(0.0)
@@ -684,7 +693,7 @@ impl<'a> Explosion<'a> {
         self.damage_entities(world);
 
         match self.block_interaction {
-            BlockInteraction::Keep => blocks.len() as u32,
+            BlockInteraction::Keep => {}
             BlockInteraction::TriggerBlock => {
                 for pos in &blocks {
                     // Vanilla `interactWithBlocks` reads the live state.
@@ -698,7 +707,6 @@ impl<'a> Explosion<'a> {
                         });
                     }
                 }
-                blocks.len() as u32
             }
             BlockInteraction::Destroy | BlockInteraction::DestroyWithDecay => {
                 let center_pos = BlockPos::floored(self.pos.x, self.pos.y, self.pos.z);
@@ -763,10 +771,33 @@ impl<'a> Explosion<'a> {
                 for (pos, stack) in drops {
                     world.drop_stack(&pos, stack);
                 }
-                // TODO: fire
-                blocks.len() as u32
             }
         }
+        if self.creates_fire {
+            let mut random = rand::rng();
+            for pos in &blocks {
+                if random.random_range(0..3) == 0 {
+                    Self::ignite_at(world, pos);
+                }
+            }
+        }
+        blocks.len() as u32
+    }
+
+    fn ignite_at(world: &Arc<World>, pos: &BlockPos) {
+        use crate::block::blocks::fire::{fire::FireBlock, soul_fire::SoulFireBlock};
+
+        if !world.get_block_state(pos).is_air()
+            || !world.get_block_state(&pos.down()).is_solid_render()
+        {
+            return;
+        }
+        let fire = if SoulFireBlock::is_soul_base(world.get_block(&pos.down())) {
+            Block::SOUL_FIRE.default_state.id
+        } else {
+            FireBlock.get_state_for_position(world.as_ref(), &Block::FIRE, pos)
+        };
+        world.set_block_state(pos, fire, BlockFlags::NOTIFY_ALL);
     }
 }
 
@@ -802,6 +833,38 @@ mod tests {
     use pumpkin_data::item_stack::ItemStack;
     use pumpkin_data::{Block, fluid::Fluid, particle::Particle, sound::Sound, tag};
     use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
+
+    #[tokio::test]
+    async fn explosion_fire_uses_surviving_opaque_support_and_includes_air() {
+        use pumpkin_world::world::BlockFlags;
+        let folder = tempfile::tempdir().unwrap();
+        let world = crate::entity::ai::test_support::world(&folder);
+        let pos = BlockPos::new(8, 64, 8);
+        world.level.loaded_chunks.insert(
+            pos.chunk_position(),
+            pumpkin_world::chunk::ChunkData::empty_sync(0, 0),
+        );
+        let explosion = Explosion::new(1.0, pos.to_centered_f64(), BlockInteraction::Destroy);
+        assert!(!explosion.get_blocks_to_destroy(&world).contains(&pos));
+        assert!(
+            explosion
+                .with_fire()
+                .get_blocks_to_destroy(&world)
+                .contains(&pos)
+        );
+
+        for (base, previous, expected) in [
+            (&Block::STONE, &Block::AIR, &Block::FIRE),
+            (&Block::SOUL_SOIL, &Block::AIR, &Block::SOUL_FIRE),
+            (&Block::GLASS, &Block::AIR, &Block::AIR),
+            (&Block::STONE, &Block::WATER, &Block::WATER),
+        ] {
+            world.set_block_state(&pos.down(), base.default_state.id, BlockFlags::FORCE_STATE);
+            world.set_block_state(&pos, previous.default_state.id, BlockFlags::FORCE_STATE);
+            Explosion::ignite_at(&world, &pos);
+            assert_eq!(world.get_block(&pos), expected);
+        }
+    }
 
     #[test]
     fn tnt_minecart_rail_protection_covers_every_rail_type() {
