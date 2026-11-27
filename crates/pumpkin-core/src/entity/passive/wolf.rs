@@ -396,15 +396,6 @@ impl Mob for WolfEntity {
             }
 
             if self.is_owned_by(&player.gameprofile.id) {
-                if item == &Item::SHEARS {
-                    player.trigger_advancement(
-                        crate::entity::player::advancement::trigger::AdvancementTrigger::PlayerShearedEquipment {
-                            entity_type: "minecraft:wolf".to_string(),
-                            item_id: "minecraft:wolf_armor".to_string(),
-                        },
-                    );
-                }
-
                 if let Some(dye) =
                     item_stack.get_data_component::<pumpkin_data::data_component_impl::DyeImpl>()
                     && dye.color.id() != self.get_collar_color()
@@ -495,5 +486,73 @@ impl WolfEntity {
             pumpkin_data::tracked_data::wolf::DATA_SOUND_VARIANT_ID,
             VarInt(i32::from(raw_id)),
         );
+    }
+}
+
+#[cfg(test)]
+mod shear_advancement_tests {
+    use super::*;
+    use crate::{data::VanillaData, server::Server};
+    use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
+    use pumpkin_data::{Advancement, data_component_impl::EquipmentSlot};
+    use pumpkin_util::{GameMode, Hand, math::vector3::Vector3};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shearing_an_unarmored_wolf_does_not_award_armor_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let basic = BasicConfiguration {
+            default_level_name: dir.path().to_string_lossy().into_owned(),
+            allow_nether: false,
+            allow_end: false,
+            ..Default::default()
+        };
+        let mut advanced = AdvancedConfiguration::default();
+        advanced.networking.bedrock.online_mode = false;
+        advanced.networking.bedrock.authentication.enabled = false;
+        let server = Server::new(
+            basic,
+            advanced,
+            TelemetryConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            VanillaData::default(),
+            vec![],
+        )
+        .await
+        .unwrap();
+        let world = server.worlds.load()[0].clone();
+        let pos = Vector3::new(0.0, 64.0, 0.0);
+        let bot = server
+            .spawn_simulated_player(&world, "WolfOwner", pos, GameMode::Survival)
+            .await
+            .unwrap();
+        let player = bot.player();
+        let wolf = WolfEntity::new(Entity::new(world, pos, &EntityType::WOLF));
+        wolf.tame(player.gameprofile.id);
+        let has_advancement = || {
+            player
+                .advancements
+                .lock()
+                .unwrap()
+                .progress
+                .map
+                .get(Advancement::HUSBANDRY_REMOVE_WOLF_ARMOR)
+                .is_some_and(crate::entity::player::advancement::AdvancementProgress::is_done)
+        };
+        let mut shears = ItemStack::new(1, &Item::SHEARS);
+        assert_eq!(
+            wolf.interact_with_hand(player, &mut shears, Hand::Right),
+            None
+        );
+        wolf.mob_interact(player, &mut shears);
+        assert!(!has_advancement());
+        wolf.get_mob_entity()
+            .set_item_slot(&EquipmentSlot::BODY, ItemStack::new(1, &Item::WOLF_ARMOR));
+        assert_eq!(
+            wolf.interact_with_hand(player, &mut shears, Hand::Right),
+            Some(true)
+        );
+        assert!(has_advancement());
     }
 }
