@@ -477,10 +477,11 @@ impl BedrockClient {
                         let mut stack = player.inventory().held_item();
                         let item_id = stack.item.id;
                         let before = stack.clone();
-                        let native_interaction = event.target.interact_with_hand(
+                        let native_interaction = event.target.interact_at(
                             player,
                             &mut stack,
                             pumpkin_util::Hand::Right,
+                            Some(data.click_position.to_f64()),
                         );
                         if !native_interaction
                             .unwrap_or_else(|| event.target.interact(player, &mut stack))
