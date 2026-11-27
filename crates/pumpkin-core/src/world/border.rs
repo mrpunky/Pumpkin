@@ -208,14 +208,16 @@ impl Worldborder {
     #[must_use]
     pub fn clamp_block(&self, x: i32, z: i32) -> (i32, i32) {
         let half = self.new_diameter / 2.0;
-        // A border narrower than one block spans no block boundary, leaving `max`
-        // below `min`. `Ord::clamp` panics on an inverted range, so collapse the
-        // range onto the single block that holds the centre instead.
-        let min_x = (self.center_x - half).floor() as i32;
-        let max_x = ((self.center_x + half).floor() as i32 - 1).max(min_x);
-        let min_z = (self.center_z - half).floor() as i32;
-        let max_z = ((self.center_z + half).floor() as i32 - 1).max(min_z);
-        (x.clamp(min_x, max_x), z.clamp(min_z, max_z))
+        let clamp_axis = |value: i32, center: f64| {
+            let min = (center - half).floor() as i32;
+            let max = ((center + half).floor() as i32).saturating_sub(1);
+            if min < max {
+                value.clamp(min, max)
+            } else {
+                center.floor() as i32
+            }
+        };
+        (clamp_axis(x, self.center_x), clamp_axis(z, self.center_z))
     }
 
     /// Clamps a position into the border on the horizontal axes.
@@ -280,5 +282,14 @@ mod tests {
         assert_eq!(border.clamp_block(100, 100), (4, 4));
         assert_eq!(border.clamp_block(-100, -100), (-5, -5));
         assert_eq!(border.clamp_block(2, -3), (2, -3));
+    }
+
+    #[test]
+    fn collapsed_axes_choose_the_block_containing_the_center() {
+        for diameter in [0.5, 1.2] {
+            let border = Worldborder::new(0.1, -1.9, diameter, 0, 5, 300);
+            assert_eq!(border.clamp_block(-100, 100), (0, -2));
+            assert_eq!(border.clamp_block(100, -100), (0, -2));
+        }
     }
 }
