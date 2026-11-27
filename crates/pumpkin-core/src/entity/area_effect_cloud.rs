@@ -517,3 +517,68 @@ impl EntityBase for AreaEffectCloudEntity {
         self
     }
 }
+
+#[cfg(test)]
+mod cloud_tests {
+    use super::*;
+    use crate::entity::mob::creeper::CreeperEntity;
+    use pumpkin_data::entity::EntityType;
+    use pumpkin_data::{effect::StatusEffect, potion::Effect};
+    use pumpkin_util::math::{boundingbox::BoundingBox, vector3::Vector3};
+    use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn exploding_creeper_leaves_a_cloud_only_when_it_has_effects() {
+        let folder = tempfile::tempdir().unwrap();
+        let world = crate::entity::ai::test_support::world(&folder);
+        let pos = Vector3::new(8.5, 64.0, 8.5);
+        let explode = |effect: Option<Effect>| {
+            let creeper = CreeperEntity::new(Entity::new(world.clone(), pos, &EntityType::CREEPER));
+            if let Some(effect) = effect {
+                creeper.mob_entity.living_entity.add_effect(effect);
+            }
+            creeper.explosion_radius.store(0, Ordering::Relaxed);
+            creeper.explode();
+        };
+        let clouds = || {
+            world.get_entities_of_type_at_box(&BoundingBox::new(pos, pos).expand_all(3.0), |kind| {
+                kind == &EntityType::AREA_EFFECT_CLOUD
+            })
+        };
+        explode(None);
+        assert!(clouds().is_empty());
+        explode(Some(Effect {
+            effect_type: &StatusEffect::POISON,
+            duration: 123,
+            amplifier: 2,
+            ambient: true,
+            show_particles: false,
+            show_icon: false,
+            blend: false,
+        }));
+        let clouds = clouds();
+        assert_eq!(clouds.len(), 1);
+        let cloud = clouds[0]
+            .cast_any()
+            .downcast_ref::<AreaEffectCloudEntity>()
+            .unwrap();
+        assert_eq!(cloud.entity.pos.load(), pos);
+        assert_eq!(*cloud.duration.lock().unwrap(), 300);
+        assert_eq!(*cloud.wait_time.lock().unwrap(), 10);
+        assert_eq!(*cloud.radius.lock().unwrap(), 2.5);
+        assert_eq!(*cloud.radius_on_use.lock().unwrap(), -0.5);
+        let effects = cloud.effects.lock().unwrap();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].0.id, StatusEffect::POISON.id);
+        assert_eq!(
+            (
+                effects[0].1,
+                effects[0].2,
+                effects[0].3,
+                effects[0].4,
+                effects[0].5
+            ),
+            (123, 2, true, false, false)
+        );
+    }
+}
