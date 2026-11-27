@@ -168,15 +168,7 @@ impl Nbt {
     #[must_use]
     pub fn write(self) -> Bytes {
         let mut bytes = Vec::new();
-        let mut writer = NbtWriteHelperJava::new(&mut bytes);
-        if writer.write_u8(COMPOUND_ID).is_ok()
-            && NbtTag::String(self.name.into())
-                .serialize_data(&mut writer)
-                .is_ok()
-        {
-            let _ = self.root_tag.serialize_content(&mut writer);
-        }
-
+        let _ = self.write_java(&mut bytes);
         bytes.into()
     }
 
@@ -196,10 +188,21 @@ impl Nbt {
         bytes.into()
     }
 
+    fn write_java(self, output: impl Write) -> Result<(), Error> {
+        let mut writer = NbtWriteHelperJava::new(output);
+        writer.write_u8(COMPOUND_ID)?;
+        writer.write_string(&self.name)?;
+        self.root_tag.serialize_content(&mut writer)
+    }
+
     /// Writes this document in the Java Edition representation.
     pub fn write_to_writer<W: Write>(self, mut writer: W) -> Result<(), io::Error> {
-        writer.write_all(&self.write())?;
-        Ok(())
+        let mut bytes = Vec::new();
+        self.write_java(&mut bytes).map_err(|e| match e {
+            Error::Incomplete(error) => error,
+            error => io::Error::new(io::ErrorKind::InvalidData, error),
+        })?;
+        writer.write_all(&bytes)
     }
 
     /// Writes this document in the Bedrock network representation.
