@@ -91,6 +91,16 @@ macro_rules! impl_block_entity_for_chest {
                 Some(self)
             }
 
+            fn on_block_replaced(
+                self: Arc<Self>,
+                world: &Arc<$crate::world::World>,
+                position: &BlockPos,
+            ) {
+                $crate::block::blocks::chests::unpack_loot_table(world, self.as_ref(), None);
+                let inventory: Arc<dyn pumpkin_inventory::Inventory> = self;
+                world.scatter_inventory(position, &inventory);
+            }
+
             fn is_comparator_dirty(&self) -> bool {
                 self.comparator_dirty
                     .load(std::sync::atomic::Ordering::Relaxed)
@@ -508,6 +518,31 @@ mod tests {
         assert_eq!(single.get_string("id"), Some("Chest"));
         assert_eq!(single.get_bool("isMovable"), Some(true));
         assert!(single.get_int("pairx").is_none());
+    }
+
+    #[tokio::test]
+    async fn breaking_an_unopened_fortress_chest_drops_its_loot_once() -> std::io::Result<()> {
+        use crate::block::entities::{BlockEntity, chest::ChestBlockEntity};
+        use std::sync::Arc;
+
+        let folder = tempfile::tempdir()?;
+        let world = crate::entity::ai::test_support::world(&folder);
+        let pos = BlockPos::new(4, 64, 4);
+        let chest = Arc::new(ChestBlockEntity::new(pos));
+        *chest.loot_table.lock().unwrap() = Some("minecraft:chests/nether_bridge".into());
+        chest.clone().on_block_replaced(&world, &pos);
+        assert!(!chest.has_loot_table());
+        let dropped = world
+            .entities
+            .load()
+            .iter()
+            .filter(|entity| entity.get_item_entity().is_some())
+            .count();
+        assert!(dropped > 0);
+        chest.on_block_replaced(&world, &pos);
+        assert_eq!(world.entities.load().len(), dropped);
+        world.level.shutdown().await;
+        Ok(())
     }
 
     #[test]
