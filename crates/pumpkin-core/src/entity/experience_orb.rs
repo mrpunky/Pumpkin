@@ -125,6 +125,23 @@ impl ExperienceOrbEntity {
         }
     }
 
+    fn apply_water_movement_or_gravity(
+        &self,
+        mut velocity: Vector3<f64>,
+        no_physics: bool,
+    ) -> Vector3<f64> {
+        if self.entity.is_submerged_in_water() {
+            // Vanilla ExperienceOrb.setUnderwaterMovement also applies when the orb intersects a block.
+            let drag = f64::from(0.99_f32);
+            velocity.x *= drag;
+            velocity.z *= drag;
+            velocity.y = (velocity.y + f64::from(0.0005_f32)).min(f64::from(0.06_f32));
+        } else if !no_physics {
+            velocity.y -= self.get_gravity();
+        }
+        velocity
+    }
+
     /// Vanilla `ExperienceOrb.followNearbyPlayer`
     /// accelerate towards a player within 8 blocks.
     fn follow_nearby_player(&self) {
@@ -277,22 +294,15 @@ impl EntityBase for ExperienceOrbEntity {
         entity.tick(caller, server);
         let bounding_box = entity.bounding_box.load();
 
-        let original_velo = entity.velocity.load();
-
-        let mut velo = original_velo;
-
         let no_physics = !self
             .entity
             .world
             .load()
             .is_space_empty(bounding_box.expand(-1.0e-7, -1.0e-7, -1.0e-7));
         self.entity.no_physics.store(no_physics, Ordering::Relaxed);
-        // TODO: isSubmergedIn
-        if !no_physics {
-            velo.y -= self.get_gravity();
-        }
-
-        entity.velocity.store(velo);
+        entity
+            .velocity
+            .store(self.apply_water_movement_or_gravity(entity.velocity.load(), no_physics));
         self.follow_nearby_player();
         let velo = entity.velocity.load();
 
@@ -411,6 +421,60 @@ impl EntityBase for ExperienceOrbEntity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn orb_buoyancy_requires_submerged_eyes() -> std::io::Result<()> {
+        use pumpkin_data::Block;
+        use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
+        use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
+
+        let folder = tempfile::tempdir()?;
+        let world = crate::entity::ai::test_support::world(&folder);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        world.set_block_state(
+            &BlockPos::new(4, 64, 4),
+            Block::WATER.default_state.id,
+            BlockFlags::SKIP_BLOCK_ADDED_CALLBACK | BlockFlags::UPDATE_KNOWN_SHAPE,
+        );
+        let orb = ExperienceOrbEntity::new(
+            Entity::new(
+                world.clone(),
+                Vector3::new(4.5, 64.0, 4.5),
+                &EntityType::EXPERIENCE_ORB,
+            ),
+            1,
+        );
+        let velocity = Vector3::new(0.5, 0.0, -0.5);
+        let submerged = orb.apply_water_movement_or_gravity(velocity, false);
+        assert_eq!(
+            submerged,
+            Vector3::new(
+                0.5 * f64::from(0.99_f32),
+                f64::from(0.0005_f32),
+                -0.5 * f64::from(0.99_f32)
+            )
+        );
+        let fast = Vector3::new(0.0, 0.2, 0.0);
+        assert_eq!(
+            orb.apply_water_movement_or_gravity(fast, true).y,
+            f64::from(0.06_f32)
+        );
+
+        orb.entity.set_pos(Vector3::new(4.5, 64.85, 4.5));
+        assert_eq!(
+            orb.apply_water_movement_or_gravity(velocity, false),
+            Vector3::new(0.5, -0.03, -0.5)
+        );
+        assert_eq!(
+            orb.apply_water_movement_or_gravity(velocity, true),
+            velocity
+        );
+        world.level.shutdown().await;
+        Ok(())
+    }
 
     #[test]
     fn unstuck_selects_nearest_free_center_and_leaves_enclosed_orbs_in_place() {
