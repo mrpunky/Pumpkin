@@ -96,7 +96,9 @@ impl HostItemStack for PluginHostState {
     ) -> wasmtime::Result<String> {
         let stack = self.get(&res)?;
         let stack = stack.lock().await;
-        Ok(stack.item.registry_key.to_string())
+        Ok(pumpkin_wasm_host_common::namespaced_registry_key(
+            stack.item.registry_key,
+        ))
     }
 
     async fn get_count(&mut self, res: Resource<ItemStackHandle>) -> wasmtime::Result<u8> {
