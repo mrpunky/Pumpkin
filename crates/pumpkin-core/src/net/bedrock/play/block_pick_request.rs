@@ -2,7 +2,6 @@
 use super::*;
 
 impl BedrockClient {
-    #[allow(clippy::too_many_lines)]
     pub fn handle_block_pick_request(&self, player: &Arc<Player>, packet: &SBlockPickRequest) {
         if !player.can_interact_with_block_at(&packet.position, 1.0) {
             return;
@@ -20,44 +19,20 @@ impl BedrockClient {
         };
         let stack = ItemStack::new(1, item);
 
-        let target_hotbar_slot = packet.max_slots as usize;
-        if target_hotbar_slot >= 9 {
-            return;
-        }
-
-        let slot_with_stack = player.inventory().get_slot_with_stack(&stack);
-
-        if slot_with_stack != -1 {
-            if pumpkin_inventory::player::player_inventory::PlayerInventory::is_valid_hotbar_index(
-                slot_with_stack as usize,
-            ) {
-                if slot_with_stack as usize != target_hotbar_slot {
-                    let target_stack = player.inventory().get_stack(target_hotbar_slot);
-                    let source_stack = player.inventory().get_stack(slot_with_stack as usize);
-                    player
-                        .inventory()
-                        .set_stack(target_hotbar_slot, source_stack);
-                    player
-                        .inventory()
-                        .set_stack(slot_with_stack as usize, target_stack);
-                }
-            } else {
-                let target_stack = player.inventory().get_stack(target_hotbar_slot);
-                let source_stack = player.inventory().get_stack(slot_with_stack as usize);
-                player
-                    .inventory()
-                    .set_stack(target_hotbar_slot, source_stack);
-                player
-                    .inventory
-                    .set_stack(slot_with_stack as usize, target_stack);
-            }
-        } else if player.gamemode.load() == GameMode::Creative {
-            player.inventory.set_stack(target_hotbar_slot, stack);
-        } else {
-            return;
-        }
-
-        player.inventory.set_selected_slot(target_hotbar_slot as u8);
+        let selected = usize::from(player.inventory.get_selected_slot());
+        let target = pick_block_slot(
+            &mut player
+                .inventory
+                .main_inventory
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            selected,
+            packet.max_slots,
+            stack,
+            player.gamemode.load() == GameMode::Creative,
+        );
+        let Some(target) = target else { return };
+        player.inventory.set_selected_slot(target as u8);
 
         // Send hotbar updates
         player.client.try_enqueue_packet_editioned(
@@ -99,5 +74,79 @@ impl BedrockClient {
             },
             storage_item: NetworkItemStackDescriptor::default(),
         });
+    }
+}
+
+fn pick_block_slot(
+    slots: &mut [ItemStack; PlayerInventory::MAIN_SIZE],
+    selected: usize,
+    max_slots: u8,
+    stack: ItemStack,
+    creative: bool,
+) -> Option<usize> {
+    let limit = usize::from(max_slots.min(9));
+    if limit == 0 {
+        return None;
+    }
+    let source = slots
+        .iter()
+        .position(|item| !item.is_empty() && item.are_items_and_components_equal(&stack));
+    if let Some(slot) = source
+        && slot < limit
+    {
+        return Some(slot);
+    }
+    let start = if selected < limit { selected } else { 0 };
+    let target = (start..limit)
+        .chain(0..start)
+        .find(|&slot| slots[slot].is_empty())
+        .unwrap_or(start);
+    if let Some(source) = source {
+        slots.swap(source, target);
+    } else if creative {
+        if !slots[target].is_empty()
+            && let Some(empty) = slots.iter().position(ItemStack::is_empty)
+        {
+            slots.swap(target, empty);
+        }
+        slots[target] = stack;
+    } else {
+        return None;
+    }
+    Some(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pumpkin_data::item::Item;
+
+    #[test]
+    fn bedrock_block_pick_uses_available_hotbar_slots() {
+        let mut slots = std::array::from_fn(|_| ItemStack::EMPTY.clone());
+        let stone = ItemStack::new(1, &Item::STONE);
+        let dirt = ItemStack::new(1, &Item::DIRT);
+        assert_eq!(
+            pick_block_slot(&mut slots, 7, 9, stone.clone(), true),
+            Some(7)
+        );
+        assert_eq!(
+            pick_block_slot(&mut slots, 0, 9, stone.clone(), false),
+            Some(7)
+        );
+        slots[0] = dirt.clone();
+        slots[1] = dirt.clone();
+        assert_eq!(
+            pick_block_slot(&mut slots, 7, 2, stone.clone(), false),
+            Some(0)
+        );
+        assert!(slots[7].are_items_and_components_equal(&dirt));
+        assert!(slots[0].are_items_and_components_equal(&stone));
+        assert_eq!(pick_block_slot(&mut slots, 0, 0, dirt.clone(), true), None);
+        assert_eq!(pick_block_slot(&mut slots, 8, 255, dirt, false), Some(1));
+        let book = ItemStack::new(1, &Item::BOOK);
+        assert_eq!(pick_block_slot(&mut slots, 0, 1, book.clone(), false), None);
+        assert_eq!(pick_block_slot(&mut slots, 0, 1, book, true), Some(0));
+        assert!(slots[2].are_items_and_components_equal(&stone));
     }
 }
