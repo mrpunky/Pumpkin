@@ -1,11 +1,11 @@
 use crate::damage::DamageType;
 use crate::data_component::DataComponent;
-use crate::data_component::DataComponent::Enchantments;
 use crate::data_component_impl::{
     BlocksAttacksImpl, ConsumableImpl, CustomDataImpl, DamageImpl, DamageResistantImpl,
     DataComponentImpl, EnchantmentGlintOverrideImpl, EnchantmentsImpl, IDSet,
-    MAX_ENCHANTMENT_LEVEL, MaxDamageImpl, MaxStackSizeImpl, Rarity, RarityImpl, SwingAnimationImpl,
-    ToolImpl, UnbreakableImpl, UseCooldownImpl, get, get_mut, read_data,
+    MAX_ENCHANTMENT_LEVEL, MaxDamageImpl, MaxStackSizeImpl, Rarity, RarityImpl,
+    StoredEnchantmentsImpl, SwingAnimationImpl, ToolImpl, UnbreakableImpl, UseCooldownImpl, get,
+    get_mut, read_data,
 };
 
 use crate::item::Item;
@@ -811,24 +811,20 @@ impl ItemStack {
             return;
         }
         let level = min(level, MAX_ENCHANTMENT_LEVEL);
-        if let Some(data) = self.get_data_component_mut::<EnchantmentsImpl>() {
-            for (enc, old_level) in data.enchantment.to_mut() {
-                if *enc == enchantment {
-                    *old_level = max(*old_level, level);
-                    return;
-                }
-            }
-            data.enchantment.to_mut().push((enchantment, level));
+        let entries = if self.item == &Item::ENCHANTED_BOOK {
+            self.get_data_component_mut::<StoredEnchantmentsImpl>()
+                .map(|data| &mut data.enchantment)
         } else {
-            self.patch.push((
-                Enchantments,
-                Some(
-                    EnchantmentsImpl {
-                        enchantment: Cow::Owned(vec![(enchantment, level)]),
-                    }
-                    .to_dyn(),
-                ),
-            ));
+            self.get_data_component_mut::<EnchantmentsImpl>()
+                .map(|data| &mut data.enchantment)
+        };
+        if let Some(entries) = entries {
+            let entries = entries.to_mut();
+            if let Some((_, old_level)) = entries.iter_mut().find(|(enc, _)| *enc == enchantment) {
+                *old_level = max(*old_level, level);
+            } else {
+                entries.push((enchantment, level));
+            }
         }
     }
 
