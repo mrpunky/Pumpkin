@@ -9796,7 +9796,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn damage_wakes_sleeping_players_before_death() -> Result<(), Box<dyn std::error::Error>>
     {
-        use crate::{data::VanillaData, entity::EntityBase};
+        use crate::data::VanillaData;
         use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
         use pumpkin_data::damage::DamageType;
         use pumpkin_util::GameMode;
@@ -9833,11 +9833,7 @@ mod tests {
         assert!(!player.is_sleeping());
         player.sleep(bed);
         player.kill();
-        assert!(
-            player
-                .get_living_entity()
-                .is_some_and(|living| living.is_dead_or_dying())
-        );
+        assert!(player.living_entity.is_dead_or_dying());
         assert!(!player.is_sleeping());
         Ok(())
     }
