@@ -211,12 +211,23 @@ fn find_spread_positions(
     None
 }
 
-/// Returns the average distance from each pile to its closest neighbor.
-fn average_min_distance(piles: &[Pile]) -> f64 {
+fn assign_team_piles(teams: impl Iterator<Item = Option<String>>) -> (usize, Vec<usize>) {
+    let mut groups = std::collections::HashMap::new();
+    let indices = teams
+        .map(|team| {
+            let next = groups.len();
+            *groups.entry(team).or_insert(next)
+        })
+        .collect();
+    (groups.len(), indices)
+}
+
+/// Vanilla averages the distance to the nearest other pile once per target.
+fn average_min_distance(piles: &[Pile], indices: &[usize]) -> f64 {
     if piles.len() < 2 {
         return 0.0;
     }
-    let mut total = 0.0;
+    let mut distances = Vec::with_capacity(piles.len());
     for pile in piles {
         let mut closest = f64::MAX;
         for other in piles {
@@ -224,11 +235,11 @@ fn average_min_distance(piles: &[Pile]) -> f64 {
                 closest = closest.min(pile.distance(other));
             }
         }
-        total += closest;
+        distances.push(closest);
     }
     #[expect(clippy::cast_precision_loss)]
-    let count = piles.len() as f64;
-    total / count
+    let count = indices.len() as f64;
+    indices.iter().map(|&index| distances[index]).sum::<f64>() / count
 }
 
 struct SpreadPlayersExecutor {
@@ -267,7 +278,16 @@ impl CommandExecutor for SpreadPlayersExecutor {
             world.dimension.height + min_y + 1
         };
 
-        let pile_count = if respect_teams { 1 } else { targets.len() };
+        let (pile_count, indices) = if respect_teams {
+            // Non-player entities share the unteamed pile in vanilla.
+            assign_team_piles(targets.iter().map(|target| {
+                target
+                    .get_player()
+                    .and_then(|player| player.get_team_name())
+            }))
+        } else {
+            (targets.len(), (0..targets.len()).collect())
+        };
 
         let Some((piles, surface_ys)) =
             find_spread_positions(&world, pile_count, spread_distance, max_height, &area)
@@ -287,9 +307,9 @@ impl CommandExecutor for SpreadPlayersExecutor {
             ));
         };
 
-        for (index, target) in targets.iter().enumerate() {
-            let pile = piles[index % pile_count];
-            let y = surface_ys[index % pile_count];
+        for (target, &index) in targets.iter().zip(&indices) {
+            let pile = piles[index];
+            let y = surface_ys[index];
             target.teleport(
                 Vector3::new(pile.x.floor() + 0.5, f64::from(y), pile.z.floor() + 0.5),
                 None,
@@ -298,7 +318,7 @@ impl CommandExecutor for SpreadPlayersExecutor {
             );
         }
 
-        let average_distance = average_min_distance(&piles);
+        let average_distance = average_min_distance(&piles, &indices);
 
         let success_key = if respect_teams {
             (
@@ -368,4 +388,24 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
                 ),
             ),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Pile, assign_team_piles, average_min_distance};
+
+    #[test]
+    fn spread_positions_are_shared_only_within_each_team() {
+        let teams = [Some("red"), None, Some("blue"), Some("red"), None];
+        let (count, indices) =
+            assign_team_piles(teams.into_iter().map(|team| team.map(str::to_owned)));
+        assert_eq!(count, 3);
+        assert_eq!(indices, [0, 1, 2, 0, 1]);
+        let piles = [
+            Pile { x: 0.0, z: 0.0 },
+            Pile { x: 2.0, z: 0.0 },
+            Pile { x: 12.0, z: 0.0 },
+        ];
+        assert_eq!(average_min_distance(&piles, &indices), 18.0 / 5.0);
+    }
 }
