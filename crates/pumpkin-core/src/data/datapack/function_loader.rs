@@ -7,20 +7,37 @@ pub fn load_test_functions<S: std::hash::BuildHasher>(
 ) -> usize {
     let before = functions.len();
     for &id in pumpkin_data::test_function::all_test_function_names() {
-        if let Some(content) = pumpkin_data::test_function::get_test_function_source(id) {
-            functions.insert(id.to_owned(), parse_function_content(content));
+        if let Some(content) = pumpkin_data::test_function::get_test_function_source(id)
+            && let Some(commands) = parse_function_content(id, content)
+        {
+            functions.insert(id.to_owned(), commands);
         }
     }
     functions.len() - before
 }
 
-fn parse_function_content(content: &str) -> Vec<String> {
-    content
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(|line| line.strip_prefix('/').unwrap_or(line).to_string())
-        .collect()
+fn parse_function_content(id: &str, content: &str) -> Option<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut lines = content.lines().map(str::trim);
+    while let Some(first) = lines.next() {
+        let mut line = first.to_owned();
+        while line.ends_with('\\') {
+            let Some(next) = lines.next() else {
+                tracing::warn!("Failed to load function '{id}': line continuation at end of file");
+                return None;
+            };
+            line.pop();
+            line.push_str(next);
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('/') {
+            line.remove(0);
+        }
+        commands.push(line);
+    }
+    Some(commands)
 }
 
 pub fn load_functions_from_dir<S: std::hash::BuildHasher>(
@@ -59,8 +76,10 @@ fn load_functions_recursive<S: std::hash::BuildHasher>(
             // Convert Windows backslashes to forward slashes if any
             let stem_path = stem_path.replace('\\', "/");
             let function_id = format!("{namespace}:{stem_path}");
-            if let Ok(content) = fs::read_to_string(&path) {
-                functions.insert(function_id, parse_function_content(&content));
+            if let Ok(content) = fs::read_to_string(&path)
+                && let Some(commands) = parse_function_content(&function_id, &content)
+            {
+                functions.insert(function_id, commands);
             }
         }
     }
@@ -121,9 +140,41 @@ fn load_tags_recursive<S: std::hash::BuildHasher>(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn loads_continued_commands_and_rejects_unterminated_functions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("continued.mcfunction"),
+            concat!(
+                "say one \\  \r\n",
+                "  two\\\r\n",
+                "  -three\r\n",
+                "# skip \\\n",
+                "say hidden\n",
+                "say literal \\\n",
+                "  #text\n",
+                "say last\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("unfinished.mcfunction"),
+            "say before\nsay \\ \n",
+        )
+        .unwrap();
+
+        let mut functions = std::collections::HashMap::new();
+        super::load_functions_from_dir("repro", dir.path(), &mut functions);
+        assert_eq!(
+            functions["repro:continued"],
+            ["say one two-three", "say literal #text", "say last"]
+        );
+        assert!(!functions.contains_key("repro:unfinished"));
+    }
+
+    #[test]
     fn parse_mcfunction_content() {
         let content = "# This is a comment\nsay Hello world\n/give @p diamond 1\n\n# Another comment\ngive @p stick 5\n";
-        let lines = super::parse_function_content(content);
+        let lines = super::parse_function_content("repro:test", content).unwrap();
 
         assert_eq!(
             lines,
