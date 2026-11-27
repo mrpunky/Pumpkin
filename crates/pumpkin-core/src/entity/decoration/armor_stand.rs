@@ -1,7 +1,13 @@
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU8, Ordering};
 
-use crate::entity::{Entity, EntityBase, living::LivingEntity};
+use crate::entity::{
+    Entity, EntityBase,
+    living::{LivingEntity, prevents_equipment_drop},
+    mob::equipment::get_equipment_slot_for_item,
+    player::Player,
+};
 use crossbeam::atomic::AtomicCell;
+use pumpkin_data::attributes::Attributes;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::{
     Block,
@@ -12,11 +18,14 @@ use pumpkin_data::{
     sound::{Sound, SoundCategory},
     tag::{self, Taggable},
 };
+use pumpkin_inventory::entity_equipment::EntityEquipment;
 use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
 use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 use pumpkin_util::math::{
     boundingbox::EntityDimensions, euler_angle::EulerAngle, vector3::Vector3,
 };
+use pumpkin_util::{GameMode, Hand};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PackedRotation {
@@ -172,14 +181,88 @@ impl ArmorStandEntity {
 
     pub fn is_slot_disabled(&self, slot: &EquipmentSlot) -> bool {
         let disabled_slots = self.disabled_slots.load(Ordering::Relaxed);
-        let slot_bit = 1 << slot.get_offset_entity_slot_id(0);
+        let slot_bit = 1 << slot.get_slot_index();
 
         (disabled_slots & slot_bit) != 0
             || (slot.slot_type() == EquipmentType::Hand && !self.should_show_arms())
     }
 
+    fn clicked_slot(&self, equipment: &EntityEquipment, hit_y: f64) -> EquipmentSlot {
+        let small = self.is_small();
+        let scale = self.living_entity.get_attribute_value(&Attributes::SCALE);
+        let y = hit_y / (scale * if small { 0.5 } else { 1.0 });
+        let occupied = |slot| {
+            equipment
+                .equipment
+                .get(&slot)
+                .is_some_and(|stack| !stack.is_empty())
+        };
+        let feet = 0.1..0.1 + if small { 0.8 } else { 0.45 };
+        let chest = if small { 1.2..1.9 } else { 0.9..1.6 };
+        let legs = 0.4..0.4 + if small { 1.0 } else { 0.8 };
+        if feet.contains(&y) && occupied(EquipmentSlot::FEET) {
+            EquipmentSlot::FEET
+        } else if chest.contains(&y) && occupied(EquipmentSlot::CHEST) {
+            EquipmentSlot::CHEST
+        } else if legs.contains(&y) && occupied(EquipmentSlot::LEGS) {
+            EquipmentSlot::LEGS
+        } else if y >= 1.6 && occupied(EquipmentSlot::HEAD) {
+            EquipmentSlot::HEAD
+        } else if !occupied(EquipmentSlot::MAIN_HAND) && occupied(EquipmentSlot::OFF_HAND) {
+            EquipmentSlot::OFF_HAND
+        } else {
+            EquipmentSlot::MAIN_HAND
+        }
+    }
+
+    fn swap_equipment(&self, held: &mut ItemStack, hit_y: f64, mode: GameMode) -> bool {
+        let mut equipment = self
+            .living_entity
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let candidate = if held.is_empty() {
+            self.clicked_slot(&equipment, hit_y)
+        } else {
+            get_equipment_slot_for_item(held)
+        };
+        let slot = if self.can_use_slot(&candidate) {
+            candidate
+        } else {
+            EquipmentSlot::MAIN_HAND
+        };
+        if self.is_slot_disabled(&slot) {
+            return false;
+        }
+
+        let previous = equipment.get(&slot);
+        let mask_offset = if previous.is_empty() { 16 } else { 8 };
+        if (held.is_empty() && previous.is_empty())
+            || self.disabled_slots.load(Ordering::Relaxed)
+                & (1 << (slot.get_slot_index() + mask_offset))
+                != 0
+        {
+            return false;
+        }
+        let replacement = if mode == GameMode::Creative && previous.is_empty() && !held.is_empty() {
+            held.copy_with_count(1)
+        } else if !held.is_empty() && held.item_count > 1 {
+            if !previous.is_empty() {
+                return false;
+            }
+            held.split(1)
+        } else {
+            std::mem::replace(held, previous)
+        };
+        equipment.put(&slot, replacement.clone());
+        drop(equipment);
+        self.living_entity
+            .send_equipment_changes(&[(slot, replacement)]);
+        true
+    }
+
     pub fn set_slot_disabled(&self, slot: &EquipmentSlot, disabled: bool) {
-        let slot_bit = 1 << slot.get_offset_entity_slot_id(0);
+        let slot_bit = 1 << slot.get_slot_index();
         let current = self.disabled_slots.load(Ordering::Relaxed);
 
         let new_val = if disabled {
@@ -214,10 +297,11 @@ impl ArmorStandEntity {
             .load()
             .drop_stack(&entity.block_pos.load(), armor_stand_item);
 
-        Self::on_break(entity);
+        self.on_break();
     }
 
-    fn on_break(entity: &Entity) {
+    fn on_break(&self) {
+        let entity = self.get_entity();
         let world = entity.world.load();
         world.play_sound(
             Sound::EntityArmorStandBreak,
@@ -225,7 +309,18 @@ impl ArmorStandEntity {
             &entity.pos.load(),
         );
 
-        // TODO: Implement equipment slots and make them drop all of their stored items.
+        let equipment = std::mem::take(
+            &mut *self
+                .living_entity
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for stack in equipment.equipment.into_values() {
+            if !stack.is_empty() && !prevents_equipment_drop(&stack) {
+                world.drop_stack(&entity.block_pos.load().up(), stack);
+            }
+        }
     }
 
     /// Spawns break particles at the armor stand's position.
@@ -247,6 +342,23 @@ impl ArmorStandEntity {
 }
 
 impl EntityBase for ArmorStandEntity {
+    fn interact_at(
+        &self,
+        player: &Arc<Player>,
+        item: &mut ItemStack,
+        _hand: Hand,
+        position: Option<Vector3<f64>>,
+    ) -> Option<bool> {
+        if self.is_marker() || item.item.id == Item::NAME_TAG.id {
+            return None;
+        }
+        let mode = player.gamemode.load();
+        Some(
+            mode == GameMode::Spectator
+                || self.swap_equipment(item, position.map_or(0.0, |pos| pos.y), mode),
+        )
+    }
+
     fn can_hit(&self) -> bool {
         !self.get_entity().is_removed() && !self.is_marker()
     }
@@ -370,7 +482,7 @@ impl EntityBase for ArmorStandEntity {
         }
 
         if damage_type.has_tag(&tag::DamageType::MINECRAFT_IS_EXPLOSION) {
-            Self::on_break(entity);
+            self.on_break();
             entity.remove();
             return false;
         }
@@ -449,4 +561,48 @@ pub enum ArmorStandFlags {
     HideBasePlate = 8,
     /// Marker Flag
     Marker = 16,
+}
+
+#[cfg(test)]
+mod equipment_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn armor_stand_swaps_equipment_at_the_clicked_height() {
+        let folder = tempfile::tempdir().unwrap();
+        let world = crate::entity::ai::test_support::world(&folder);
+        let stand = ArmorStandEntity::new(Entity::new(
+            world,
+            Vector3::new(0.0, 64.0, 0.0),
+            &EntityType::ARMOR_STAND,
+        ));
+        let mut held = ItemStack::new(1, &Item::IRON_HELMET);
+        assert!(stand.swap_equipment(&mut held, 0.0, GameMode::Survival));
+        assert!(held.is_empty());
+        held = ItemStack::new(1, &Item::DIAMOND_HELMET);
+        assert!(stand.swap_equipment(&mut held, 0.0, GameMode::Survival));
+        assert_eq!(held.item.id, Item::IRON_HELMET.id);
+
+        held = ItemStack::new(1, &Item::IRON_BOOTS);
+        assert!(stand.swap_equipment(&mut held, 0.0, GameMode::Creative));
+        assert_eq!(held.item.id, Item::IRON_BOOTS.id);
+        stand.set_small(true);
+        held = ItemStack::EMPTY.clone();
+        assert!(stand.swap_equipment(&mut held, 0.9, GameMode::Survival));
+        assert_eq!(held.item.id, Item::DIAMOND_HELMET.id);
+        held = ItemStack::EMPTY.clone();
+        stand.disabled_slots.store(1 << (1 + 8), Ordering::Relaxed);
+        assert!(!stand.swap_equipment(&mut held, 0.20, GameMode::Survival));
+        stand.disabled_slots.store(0, Ordering::Relaxed);
+        assert!(stand.swap_equipment(&mut held, 0.20, GameMode::Survival));
+        assert_eq!(held.item.id, Item::IRON_BOOTS.id);
+
+        held = ItemStack::new(3, &Item::DIAMOND);
+        assert!(!stand.swap_equipment(&mut held, 0.0, GameMode::Survival));
+        stand.set_show_arms(true);
+        assert!(stand.swap_equipment(&mut held, 0.0, GameMode::Survival));
+        assert_eq!(held.item_count, 2);
+        assert!(!stand.swap_equipment(&mut held, 0.0, GameMode::Survival));
+        assert_eq!(held.item_count, 2);
+    }
 }
