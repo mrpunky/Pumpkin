@@ -1099,6 +1099,13 @@ impl Server {
         let mut event = ServerBroadcastEvent::new(message.clone(), sender_name.clone());
         event = self.plugin_manager.fire_blocking(self, event);
         if !event.cancelled {
+            if chat_type == pumpkin_data::world::SAY_COMMAND {
+                let announcement = TextComponent::translate(
+                    pumpkin_data::translation::java::CHAT_TYPE_ANNOUNCEMENT,
+                    [event.sender.clone(), event.message.clone()],
+                );
+                info!("{}", announcement.get_text());
+            }
             for world in self.worlds.load().iter() {
                 world.broadcast_message(&event.message, &event.sender, chat_type, target_name);
             }
