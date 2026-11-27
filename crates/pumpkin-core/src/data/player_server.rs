@@ -1,17 +1,48 @@
 use crate::{
     entity::{NBTStorage, player::Player},
     server::Server,
+    world::World,
 };
 use crossbeam::atomic::AtomicCell;
 use pumpkin_inventory::screen_handler::ScreenHandler;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_world::data::player_data::{PlayerDataError, PlayerDataStorage};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
 use tracing::{debug, error};
+use uuid::Uuid;
+
+#[derive(Default)]
+struct PlayerSaveOrder {
+    next: AtomicU64,
+    committed: Mutex<u64>,
+}
+
+struct PlayerSaveTicket {
+    uuid: Uuid,
+    order: Arc<PlayerSaveOrder>,
+    generation: u64,
+}
+
+impl PlayerSaveTicket {
+    fn save(self, storage: &PlayerDataStorage, data: NbtCompound) -> Result<(), PlayerDataError> {
+        let mut committed = self
+            .order
+            .committed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.generation > *committed {
+            storage.save_player_data(&self.uuid, data)?;
+            *committed = self.generation;
+        }
+        Ok(())
+    }
+}
 
 /// Helper for managing player data in the server context.
 ///
@@ -19,6 +50,7 @@ use tracing::{debug, error};
 /// convenience methods for player handling.
 pub struct ServerPlayerData {
     storage: Arc<PlayerDataStorage>,
+    pending_saves: Mutex<HashMap<Uuid, Weak<PlayerSaveOrder>>>,
     save_interval: Duration,
     last_save: AtomicCell<Instant>,
 }
@@ -28,9 +60,49 @@ impl ServerPlayerData {
     pub fn new(data_path: impl Into<PathBuf>, save_interval: Duration, enabled: bool) -> Self {
         Self {
             storage: Arc::new(PlayerDataStorage::new(data_path, enabled)),
+            pending_saves: Mutex::default(),
             save_interval,
             last_save: AtomicCell::new(Instant::now()),
         }
+    }
+
+    // Assign the order before capturing NBT, not when a background worker starts.
+    fn reserve_save(&self, uuid: Uuid) -> PlayerSaveTicket {
+        let mut pending = self
+            .pending_saves
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let weak = pending.entry(uuid).or_default();
+        let order = weak.upgrade().unwrap_or_else(|| {
+            let order = Arc::new(PlayerSaveOrder::default());
+            *weak = Arc::downgrade(&order);
+            order
+        });
+        let generation = order.next.fetch_add(1, Ordering::Relaxed) + 1;
+        PlayerSaveTicket {
+            uuid,
+            order,
+            generation,
+        }
+    }
+
+    fn online_snapshot(
+        &self,
+        world: &World,
+        player: &Arc<Player>,
+    ) -> Option<(PlayerSaveTicket, NbtCompound)> {
+        if !player.client.should_persist_player_data() {
+            return None;
+        }
+        let ticket = self.reserve_save(player.gameprofile.id);
+        // The world's original player list may predate a disconnect or a reconnect.
+        let current = world.get_player_by_uuid(ticket.uuid)?;
+        if !Arc::ptr_eq(&current, player) {
+            return None;
+        }
+        let mut data = NbtCompound::new();
+        player.write_nbt(&mut data);
+        Some((ticket, data))
     }
 
     /// Handles a player leaving the server.
@@ -68,17 +140,20 @@ impl ServerPlayerData {
 
         if should_save && self.storage.is_save_enabled() {
             self.last_save.store(now);
+            self.pending_saves
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|_, order| order.strong_count() > 0);
             // Snapshot all online players periodically across all worlds
             let mut snapshots = Vec::new();
             for world in server.worlds.load().iter() {
-                for player in world.players.load().iter() {
-                    if !player.client.should_persist_player_data() {
-                        continue;
-                    }
-                    let mut nbt = NbtCompound::new();
-                    player.write_nbt(&mut nbt);
-                    snapshots.push((player.gameprofile.id, nbt));
-                }
+                snapshots.extend(
+                    world
+                        .players
+                        .load()
+                        .iter()
+                        .filter_map(|player| self.online_snapshot(world, player)),
+                );
             }
 
             if snapshots.is_empty() {
@@ -89,8 +164,9 @@ impl ServerPlayerData {
             // The tick runs on a simulation thread with no Tokio context, so use the
             // server's runtime handle instead of `tokio::task::spawn_blocking`.
             server.runtime.spawn_blocking(move || {
-                for (uuid, nbt) in snapshots {
-                    if let Err(e) = storage.save_player_data(&uuid, nbt) {
+                for (ticket, nbt) in snapshots {
+                    let uuid = ticket.uuid;
+                    if let Err(e) = ticket.save(&storage, nbt) {
                         error!("Failed to save player data for {uuid}: {e}");
                     }
                 }
@@ -104,17 +180,20 @@ impl ServerPlayerData {
     /// This function immediately saves all online players' data to disk.
     /// Useful for server shutdown or backup operations.
     pub fn save_all_players(&self, server: &Server) -> Result<(), PlayerDataError> {
+        if !self.storage.is_save_enabled() {
+            return Ok(());
+        }
         let mut total_players = 0;
 
         // Save players from all worlds
         for world in server.worlds.load().iter() {
-            for player in world
+            for (ticket, data) in world
                 .players
                 .load()
                 .iter()
-                .filter(|player| player.client.should_persist_player_data())
+                .filter_map(|player| self.online_snapshot(world, player))
             {
-                self.extract_data_and_save_player(player)?;
+                ticket.save(&self.storage, data)?;
                 total_players += 1;
             }
         }
@@ -176,12 +255,11 @@ impl ServerPlayerData {
             return Ok(());
         }
 
-        let uuid = player.gameprofile.id;
+        let ticket = self.reserve_save(player.gameprofile.id);
         let mut nbt = NbtCompound::new();
         player.write_nbt(&mut nbt);
 
-        self.storage.save_player_data(&uuid, nbt)?;
-        Ok(())
+        ticket.save(&self.storage, nbt)
     }
 }
 
@@ -280,6 +358,24 @@ mod test {
         let (load_success, empty_nbt) = storage.load_player_data(&uuid).unwrap();
         assert!(!load_success);
         assert_eq!(empty_nbt.child_tags.len(), 0);
+    }
+
+    #[test]
+    fn delayed_periodic_snapshot_cannot_replace_disconnect_save() {
+        let dir = tempdir().unwrap();
+        let server_data = ServerPlayerData::new(dir.path(), Duration::from_mins(5), true);
+        let id = Uuid::new_v4();
+        let periodic = server_data.reserve_save(id);
+        let disconnect = server_data.reserve_save(id);
+        let mut newer = NbtCompound::new();
+        newer.put_int("Score", 7);
+        disconnect
+            .save(&server_data.storage, newer.clone())
+            .unwrap();
+        periodic
+            .save(&server_data.storage, NbtCompound::new())
+            .unwrap();
+        assert_eq!(server_data.load_data(&id).unwrap(), Some(newer));
     }
 
     #[tokio::test]
