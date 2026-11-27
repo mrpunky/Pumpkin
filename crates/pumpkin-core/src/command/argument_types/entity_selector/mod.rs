@@ -19,7 +19,7 @@ use pumpkin_util::math::bounds::{DoubleBounds, FloatDegreeBounds, IntBounds};
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::math::wrap_degrees;
 use rand::seq::SliceRandom;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
@@ -36,6 +36,7 @@ pub struct EntitySelector {
     /// A list of predicates that must be satisfied by an entity to be part
     /// of this selector. Used for things like checking a game mode.
     pub predicates: Vec<EntitySelectorPredicate>,
+    type_tags: Vec<(String, bool)>,
     /// The distance range that this selector allows.
     pub distance: Option<DoubleBounds>,
     /// A function corresponding to how positions are provided for this selector, provided
@@ -118,7 +119,7 @@ impl EntitySelector {
         } else {
             let origin = self.position_function.apply(source.position);
             let bounding_box = self.absolute_bounding_box(origin);
-            let predicate = self.predicate(origin, bounding_box);
+            let predicate = self.predicate(source, origin, bounding_box);
             if self.is_current_entity {
                 Ok(source
                     .entity
@@ -192,7 +193,7 @@ impl EntitySelector {
         } else {
             let origin = self.position_function.apply(source.position);
             let bounding_box = self.absolute_bounding_box(origin);
-            let predicate = self.predicate(origin, bounding_box);
+            let predicate = self.predicate(source, origin, bounding_box);
             if self.is_current_entity {
                 Ok(source
                     .entity
@@ -252,10 +253,15 @@ impl EntitySelector {
     #[must_use]
     fn predicate(
         &self,
+        source: &CommandSource,
         pos: Vector3<f64>,
         bounding_box: Option<BoundingBox>,
     ) -> EntitySelectorPredicate {
         let mut list = self.predicates.clone();
+        for (tag, invert) in &self.type_tags {
+            let members = source.server().datapack_manager.entity_type_tag_ids(tag);
+            list.push(EntitySelectorPredicate::EntityTypeTag(members, *invert));
+        }
 
         if let Some(bounding_box) = bounding_box {
             list.push(EntitySelectorPredicate::BoundingBox(bounding_box));
@@ -381,6 +387,7 @@ pub enum EntitySelectorPredicate {
     Distance(DoubleBounds, Vector3<f64>),
     /// A predicate to check the entity type. This check can also be inverted.
     EntityType(&'static EntityType, bool),
+    EntityTypeTag(HashSet<u16>, bool),
     /// A predicate to check the entity's name (custom or profile name).
     Name(String, bool),
     /// A predicate to check the entity's scoreboard tags.
@@ -507,6 +514,9 @@ impl EntitySelectorPredicate {
             Self::EntityType(expected_type, invert) => {
                 let actual_type = entity.get_entity().entity_type;
                 (actual_type.id == expected_type.id) ^ invert
+            }
+            Self::EntityTypeTag(members, invert) => {
+                members.contains(&entity.get_entity().entity_type.id) ^ invert
             }
             Self::Name(expected_name, invert) => {
                 let actual_name = entity_actual_name(entity);

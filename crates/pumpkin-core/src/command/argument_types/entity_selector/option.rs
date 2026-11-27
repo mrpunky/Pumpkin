@@ -288,7 +288,17 @@ impl EntitySelectorOption {
             Self::Type => {
                 let start = parser.reader.cursor();
                 let invert = parser.consume_inverted_start();
-                if parser.has_flag(Flags::ENTITY_TYPE_INVERTED) && !invert {
+                if parser.consume_tag_start() {
+                    let tag = Identifier::from_reader(parser.reader)?.to_string();
+                    if parser.type_tags.iter().any(|(id, _)| *id == tag) {
+                        parser.reader.set_cursor(start);
+                        return Err(self.inapplicable_error(parser.reader));
+                    }
+                    parser.type_tags.push((tag, invert));
+                    parser.set_flag(Flags::ENTITY_TYPE_MULTIPLE, true);
+                    return Ok(());
+                }
+                if parser.has_flag(Flags::ENTITY_TYPE_MULTIPLE) && !invert {
                     parser.reader.set_cursor(start);
                     return Err(self.inapplicable_error(parser.reader));
                 }
@@ -311,9 +321,10 @@ impl EntitySelectorOption {
                     }
                     parser.add_predicate(EntitySelectorPredicate::EntityType(entity_type, invert));
                     if invert {
-                        parser.set_flag(Flags::ENTITY_TYPE_INVERTED, true);
+                        parser.set_flag(Flags::ENTITY_TYPE_MULTIPLE, true);
                     } else {
                         parser.entity_type = Some(entity_type);
+                        parser.set_flag(Flags::ENTITY_TYPE_SINGLE, true);
                     }
                     Ok(())
                 } else {
@@ -465,7 +476,7 @@ impl EntitySelectorOption {
             Self::Sort => !parser.is_current_entity && !parser.has_flag(Flags::SORT_SET),
             Self::Gamemode => !parser.has_flag(Flags::GAMEMODE_EQUALS_SET),
             Self::Team => !parser.has_flag(Flags::TEAM_EQUALS_SET),
-            Self::Type => parser.entity_type.is_none(),
+            Self::Type => !parser.has_flag(Flags::ENTITY_TYPE_SINGLE),
             Self::Scores => !parser.has_flag(Flags::SCORES_SET),
             Self::Advancements => !parser.has_flag(Flags::ADVANCEMENTS_SET),
             Self::Tag | Self::Nbt | Self::Predicate => true,

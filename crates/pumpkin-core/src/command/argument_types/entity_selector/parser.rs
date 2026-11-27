@@ -75,12 +75,14 @@ bitflags! {
         const LIMIT_SET = 1 << 7;
         /// Whether the `sort` option has been set.
         const SORT_SET = 1 << 8;
-        /// Whether the `type` (entity type) option is inverted.
-        const ENTITY_TYPE_INVERTED = 1 << 9;
+        /// Whether a negated entity type or a type tag was specified.
+        const ENTITY_TYPE_MULTIPLE = 1 << 9;
         /// Whether the `scores` option has been set.
         const SCORES_SET = 1 << 10;
         /// Whether the `advancements` option has been set.
         const ADVANCEMENTS_SET = 1 << 11;
+        /// Whether a single explicit entity type was specified.
+        const ENTITY_TYPE_SINGLE = 1 << 12;
     }
 }
 
@@ -98,6 +100,7 @@ pub struct EntitySelectorParser<'b, 'a> {
     pub(crate) delta: Vector3<Option<f64>>,
     pub(crate) rotation: Vector2<Option<FloatDegreeBounds>>,
     predicates: Vec<EntitySelectorPredicate>,
+    pub(super) type_tags: Vec<(String, bool)>,
     pub(crate) order: Order,
     player_name: Option<String>,
     entity_uuid: Option<Uuid>,
@@ -130,6 +133,7 @@ impl<'b, 'a> EntitySelectorParser<'b, 'a> {
             delta: Vector3::default(),
             rotation: Vector2::default(),
             predicates: vec![],
+            type_tags: vec![],
             order: Order::Arbitrary,
             player_name: None,
             entity_uuid: None,
@@ -190,6 +194,7 @@ impl<'b, 'a> EntitySelectorParser<'b, 'a> {
             max_selected: self.max_selected,
             includes_entities: self.includes_entities,
             predicates: self.predicates,
+            type_tags: self.type_tags,
             distance: self.distance,
             position_function,
             bounding_box,
@@ -634,6 +639,16 @@ mod tests {
         assert!(parse("@e[type=!minecraft:iron_golem]"));
         assert!(!parse("@e[type=pumpkin:iron_golem]"));
         assert!(!parse("@e[type=minecraft:not_an_entity]"));
+    }
+
+    #[test]
+    fn entity_type_tag_option_combinations() {
+        assert!(parse("@a[type=#repro:players]"));
+        assert!(parse("@e[type=!pig,type=#repro:one,type=!#repro:two]"));
+        assert!(parse("@e[type=#repro:one,type=!pig]"));
+        assert!(!parse("@e[type=#skeletons,type=!#minecraft:skeletons]"));
+        assert!(!parse("@e[type=#repro:one,type=pig]"));
+        assert!(!parse("@e[type=pig,type=#repro:one]"));
     }
 
     #[test]
