@@ -1,5 +1,5 @@
 use crate::block::entities::BlockEntity;
-use crate::entity::EntityBase;
+use crate::entity::{EntityBase, living::LivingEntity};
 use crate::world::World;
 use arc_swap::ArcSwapOption;
 use crossbeam::atomic::AtomicCell;
@@ -31,7 +31,7 @@ impl NearbyRaiders {
             .filter(move |entity| {
                 entity
                     .get_living_entity()
-                    .is_some_and(|living| living.is_alive())
+                    .is_some_and(LivingEntity::is_alive)
                     && center.squared_distance_to_vec(&entity.get_entity().pos.load())
                         < radius * radius
             })
