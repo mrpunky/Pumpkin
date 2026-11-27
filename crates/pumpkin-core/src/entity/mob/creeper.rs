@@ -22,6 +22,7 @@ use crate::entity::{
         swim::SwimGoal, wander_around::WanderAroundGoal,
     },
     ai::target_match::TargetMatch,
+    area_effect_cloud::AreaEffectCloudEntity,
     mob::{Mob, MobEntity},
     player::Player,
 };
@@ -120,8 +121,47 @@ impl CreeperEntity {
             radius * multiplier,
             crate::world::ExplosionInteraction::Mob,
         );
-        // TODO: spawn area effect cloud with potion effects
+        self.spawn_lingering_cloud();
         entity.remove();
+    }
+    fn spawn_lingering_cloud(&self) {
+        let living = &self.mob_entity.living_entity;
+        let effects: Vec<_> = living
+            .active_effects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .map(|effect| {
+                (
+                    effect.effect_type,
+                    effect.duration,
+                    effect.amplifier,
+                    effect.ambient,
+                    effect.show_particles,
+                    effect.show_icon,
+                )
+            })
+            .collect();
+        if effects.is_empty() {
+            return;
+        }
+        let world = living.entity.world.load();
+        let cloud = AreaEffectCloudEntity::create(
+            Entity::new(
+                Arc::clone(&world),
+                living.entity.pos.load(),
+                &EntityType::AREA_EFFECT_CLOUD,
+            ),
+            ItemStack::EMPTY.clone(),
+            effects,
+            300,
+            2.5,
+            20,
+            10,
+            -0.5,
+            0,
+        );
+        world.spawn_entity(cloud);
     }
 }
 
