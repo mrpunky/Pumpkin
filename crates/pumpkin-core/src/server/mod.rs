@@ -712,18 +712,22 @@ impl Server {
         &self,
         id: &uuid::Uuid,
     ) -> Option<(Arc<World>, Option<pumpkin_nbt::compound::NbtCompound>)> {
-        let first_world = self.worlds.load().first().cloned()?;
+        let worlds = self.worlds.load();
+        let first_world = worlds.first()?.clone();
         let Ok(Some(data)) = self.player_data_storage.load_data(id) else {
             return Some((first_world, None));
         };
         let Some(dimension_key) = data.get_string("Dimension") else {
             return Some((first_world, Some(data)));
         };
-        let Some(dimension) = Dimension::from_name(dimension_key) else {
-            warn!("Invalid dimension key in player data: {dimension_key}");
+        let Some(world) = worlds
+            .iter()
+            .find(|w| w.dimension.minecraft_name == dimension_key)
+        else {
+            warn!("Player's saved dimension is not loaded: {dimension_key}");
             return Some((first_world, Some(data)));
         };
-        Some((self.get_world_from_dimension(dimension), Some(data)))
+        Some((world.clone(), Some(data)))
     }
 
     pub fn add_player(
@@ -1624,5 +1628,55 @@ impl Server {
                 plugin_name,
             );
         self.plugin_manager.fire(self, disable_event).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restores_saved_custom_world_on_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let basic = BasicConfiguration {
+            default_level_name: dir.path().to_string_lossy().into_owned(),
+            allow_nether: false,
+            allow_end: false,
+            ..Default::default()
+        };
+        let mut advanced = AdvancedConfiguration::default();
+        advanced.networking.bedrock.online_mode = false;
+        advanced.networking.bedrock.authentication.enabled = false;
+        let server = Server::new(
+            basic,
+            advanced,
+            TelemetryConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            VanillaData::default(),
+            vec![],
+        )
+        .await
+        .unwrap();
+        let dimension = Dimension {
+            minecraft_name: "example:lobby",
+            ..Dimension::OVERWORLD
+        };
+        let custom = server.create_world("lobby".into(), dimension);
+        let default = server.worlds.load()[0].clone();
+        let id = uuid::Uuid::new_v4();
+        let storage = pumpkin_world::data::player_data::PlayerDataStorage::new(
+            dir.path().join("players/data"),
+            true,
+        );
+        for (key, expected) in [("example:lobby", &custom), ("example:removed", &default)] {
+            let mut data = pumpkin_nbt::compound::NbtCompound::new();
+            data.put_string("Dimension", key.to_owned());
+            storage.save_player_data(&id, data).unwrap();
+            let (world, saved) = server.load_player_world(&id).unwrap();
+            assert!(Arc::ptr_eq(&world, expected), "{key}");
+            assert_eq!(saved.unwrap().get_string("Dimension"), Some(key));
+        }
     }
 }
