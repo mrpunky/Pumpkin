@@ -1,7 +1,8 @@
 use crate::block::PathComputationType;
 use crate::entity::EntityBase;
-use crate::entity::mob::spawn::finalize_spawn;
+use crate::entity::mob::spawn::{EntitySpawnReason, SpawnGroupData, finalize_spawn};
 use crate::entity::r#type::{check_spawn_rules, from_type};
+use crate::plugin::api::events::entity::creature_spawn::CreatureSpawnReason;
 use crate::world::World;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
@@ -840,19 +841,12 @@ pub fn spawn_category_for_position(
                             && mob.remove_when_far_away(player_distance_sq))
                     });
 
-                    if is_valid_for_mob {
-                        group_data = finalize_spawn(
-                            &entity,
-                            world,
-                            crate::entity::mob::spawn::EntitySpawnReason::Natural,
-                            group_data,
-                        );
+                    if is_valid_for_mob && spawn_natural_mob(world, &entity, &mut group_data) {
                         cluster_size += 1;
                         group_size += 1;
                         let max_group_size_reached = entity
                             .get_mob()
                             .is_some_and(|mob| mob.is_max_group_size_reached(group_size));
-                        world.spawn_entity_non_save(entity);
                         if cluster_size >= entity_type.limit_per_chunk {
                             return;
                         }
@@ -867,6 +861,19 @@ pub fn spawn_category_for_position(
             ll += 1;
         }
     }
+}
+
+fn spawn_natural_mob(
+    world: &Arc<World>,
+    entity: &Arc<dyn EntityBase>,
+    group_data: &mut Option<SpawnGroupData>,
+) -> bool {
+    if !world.allows_creature_spawn(entity.as_ref(), CreatureSpawnReason::Natural, None) {
+        return false;
+    }
+    *group_data = finalize_spawn(entity, world, EntitySpawnReason::Natural, group_data.take());
+    world.spawn_entity_non_save(entity.clone());
+    true
 }
 
 #[must_use]
@@ -1170,6 +1177,73 @@ fn is_burning_block(block: &Block) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn natural_spawns_can_be_cancelled_before_entering_the_world()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::data::VanillaData;
+        use crate::plugin::api::events::entity::creature_spawn::CreatureSpawnEvent;
+        use crate::plugin::{BoxFuture, EventPriority, EventRwHandler};
+        use crate::server::Server;
+        use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
+
+        struct CancelWest;
+        impl EventRwHandler<CreatureSpawnEvent> for CancelWest {
+            fn handle<'a>(
+                &'a self,
+                _server: &'a Arc<Server>,
+                event: &'a mut CreatureSpawnEvent,
+            ) -> BoxFuture<'a, ()> {
+                Box::pin(async move {
+                    assert_eq!(event.spawn_reason, "natural");
+                    assert!(event.player.is_none());
+                    event.cancelled = event.position.x < 0.0;
+                })
+            }
+        }
+
+        let directory = tempfile::tempdir()?;
+        let basic = BasicConfiguration {
+            default_level_name: directory
+                .path()
+                .join("world")
+                .to_string_lossy()
+                .into_owned(),
+            allow_nether: false,
+            allow_end: false,
+            ..Default::default()
+        };
+        let mut advanced = AdvancedConfiguration::default();
+        advanced.networking.bedrock.online_mode = false;
+        let server = Server::new(
+            basic,
+            advanced,
+            TelemetryConfig::default(),
+            VanillaData::default(),
+            vec![],
+        )
+        .await?;
+        let world = server.worlds.load().first().cloned().ok_or("no world")?;
+        server
+            .plugin_manager
+            .register_blocking(Arc::new(CancelWest), EventPriority::Normal, None);
+        let mut group_data = None;
+        for (x, expected) in [(-1.0, false), (1.0, true)] {
+            let uuid = Uuid::new_v4();
+            let mob = from_type(&EntityType::PIG, Vector3::new(x, 64.0, 0.0), &world, uuid);
+            assert_eq!(spawn_natural_mob(&world, &mob, &mut group_data), expected);
+            assert_eq!(
+                world
+                    .entities
+                    .load()
+                    .iter()
+                    .any(|e| e.get_entity().entity_uuid == uuid),
+                expected
+            );
+        }
+        world.level.shutdown().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn spawn_state_counts_entities_outside_active_chunks()

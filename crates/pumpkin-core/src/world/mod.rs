@@ -5647,8 +5647,25 @@ impl World {
         reason: crate::plugin::api::events::entity::creature_spawn::CreatureSpawnReason,
         player: Option<Arc<Player>>,
     ) -> bool {
+        self.allows_creature_spawn(entity.as_ref(), reason, player) && self.spawn_entity(entity)
+    }
+
+    fn allows_creature_spawn(
+        self: &Arc<Self>,
+        entity: &dyn EntityBase,
+        reason: crate::plugin::api::events::entity::creature_spawn::CreatureSpawnReason,
+        player: Option<Arc<Player>>,
+    ) -> bool {
+        use crate::plugin::api::events::entity::creature_spawn::CreatureSpawnEvent;
+
+        let Some(server) = self.server.upgrade() else {
+            return true;
+        };
+        if !server.plugin_manager.has_handlers::<CreatureSpawnEvent>() {
+            return true;
+        }
         let base = entity.get_entity();
-        let mut event = crate::plugin::api::events::entity::creature_spawn::CreatureSpawnEvent::new(
+        let event = CreatureSpawnEvent::new(
             base.entity_id,
             base.entity_type.resource_name.to_string(),
             base.pos.load(),
@@ -5656,13 +5673,10 @@ impl World {
             reason,
             player,
         );
-        if let Some(server) = self.server.upgrade() {
-            event = server.plugin_manager.fire_blocking(&server, event);
-        }
-        if event.cancelled {
-            return false;
-        }
-        self.spawn_entity(entity)
+        !server
+            .plugin_manager
+            .fire_blocking(&server, event)
+            .cancelled
     }
 
     #[expect(clippy::needless_pass_by_value)]
