@@ -8,6 +8,7 @@ use serde::Deserialize;
 pub struct DynamicTagEntry {
     pub id: String,
     pub values: Vec<String>,
+    pub(super) replaces_builtin: bool,
 }
 
 #[derive(Deserialize, Debug)]
@@ -111,6 +112,7 @@ fn load_tag_category_recursive<S: std::hash::BuildHasher>(
                         DynamicTagEntry {
                             id: tag_id,
                             values: string_values,
+                            replaces_builtin: true,
                         },
                     );
                 } else {
@@ -119,7 +121,7 @@ fn load_tag_category_recursive<S: std::hash::BuildHasher>(
                             .entry(tag_id.clone())
                             .or_insert_with(|| DynamicTagEntry {
                                 id: tag_id,
-                                values: Vec::new(),
+                                ..DynamicTagEntry::default()
                             });
                     for val in string_values {
                         if !entry.values.contains(&val) {

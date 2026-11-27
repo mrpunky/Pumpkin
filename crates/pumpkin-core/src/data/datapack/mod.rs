@@ -16,7 +16,7 @@ pub mod test_loader;
 pub mod trade_loader;
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -857,6 +857,47 @@ impl DatapackManager {
             test_instances.registry_entries = self.get_test_instance_registry_entries();
         }
         registries
+    }
+
+    /// Resolves entity type tags against the currently loaded packs before selecting entities.
+    #[must_use]
+    pub(crate) fn entity_type_tag_ids(&self, tag_id: &str) -> HashSet<u16> {
+        use pumpkin_data::entity::EntityType;
+        use pumpkin_data::tag::{RegistryKey, get_tag_ids};
+        use pumpkin_util::identifier::Identifier;
+
+        let tags = self
+            .tags
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let category = tags.get("entity_type");
+        let mut visited = HashSet::new();
+        let mut pending = vec![tag_id.to_owned()];
+        let mut members = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if visited.contains(&id) {
+                continue;
+            }
+            let entry = category.and_then(|tags| tags.get(&id));
+            if entry.is_none_or(|entry| !entry.replaces_builtin)
+                && let Some(builtin) = get_tag_ids(RegistryKey::EntityType, &id)
+            {
+                members.extend(builtin);
+            }
+            if let Some(entry) = entry {
+                for value in &entry.values {
+                    if let Some(tag) = value.strip_prefix('#') {
+                        if let Ok(tag) = Identifier::parse(tag) {
+                            pending.push(tag.to_string());
+                        }
+                    } else if let Some(entity_type) = EntityType::from_name(value) {
+                        members.insert(entity_type.id);
+                    }
+                }
+            }
+            visited.insert(id);
+        }
+        members
     }
 
     #[must_use]
@@ -2524,6 +2565,51 @@ mod tests {
         )
         .await
         .expect("the test server must start")
+    }
+
+    #[tokio::test]
+    async fn selectors_match_datapack_entity_type_tags() {
+        use crate::command::argument_types::entity_selector::parser::EntitySelectorParser;
+        use crate::command::string_reader::StringReader;
+        use pumpkin_data::entity::EntityType;
+
+        let world_dir = tempfile::tempdir().expect("tempdir");
+        let tags = world_dir
+            .path()
+            .join("datapacks/test/data/repro/tags/entity_type");
+        std::fs::create_dir_all(&tags).expect("create entity type tag directory");
+        std::fs::write(tags.join("test.json"), r#"{"values":["minecraft:pig"]}"#)
+            .expect("write pig tag");
+        std::fs::write(tags.join("nested.json"), r##"{"values":["#repro:test"]}"##)
+            .expect("write nested tag");
+        let server = test_server(world_dir.path()).await;
+        server.datapack_manager.load_all(
+            world_dir.path(),
+            &["file/test".to_string()],
+            &server.recipe_manager,
+        );
+        let source = crate::command::CommandSender::Console.into_source(&server);
+        for command in ["summon pig 0 64 0", "summon cow 0 64 0"] {
+            server
+                .command_dispatcher
+                .load()
+                .execute_input(command, &source)
+                .expect("summon test entity");
+        }
+        for (input, expected) in [
+            ("@e[type=#repro:test,limit=1]", &EntityType::PIG),
+            ("@e[type=!#repro:test,limit=1]", &EntityType::COW),
+            ("@e[type=#repro:nested,limit=1]", &EntityType::PIG),
+        ] {
+            let mut reader = StringReader::new(input);
+            let selector = EntitySelectorParser::new(&mut reader, true)
+                .parse_and_consume()
+                .expect("parse tag selector");
+            let entity = selector
+                .find_single_entity(&source)
+                .expect("select test entity");
+            assert_eq!(entity.get_entity().entity_type, expected);
+        }
     }
 
     #[tokio::test]
