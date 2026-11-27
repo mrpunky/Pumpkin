@@ -15,6 +15,7 @@ use crate::command::context::command_context::CommandContext;
 use crate::command::errors::error_types::CommandErrorType;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
+use crate::entity::player::Player;
 use crate::world::World;
 
 const DESCRIPTION: &str = "Teleports entities to random surface locations within an area.";
@@ -280,11 +281,11 @@ impl CommandExecutor for SpreadPlayersExecutor {
 
         let (pile_count, indices) = if respect_teams {
             // Non-player entities share the unteamed pile in vanilla.
-            assign_team_piles(targets.iter().map(|target| {
-                target
-                    .get_player()
-                    .and_then(|player| player.get_team_name())
-            }))
+            assign_team_piles(
+                targets
+                    .iter()
+                    .map(|target| target.get_player().and_then(Player::get_team_name)),
+            )
         } else {
             (targets.len(), (0..targets.len()).collect())
         };
