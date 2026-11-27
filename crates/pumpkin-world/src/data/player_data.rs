@@ -137,21 +137,45 @@ impl PlayerDataStorage {
             return Err(PlayerDataError::Io(e));
         }
 
-        // Create the file and write directly with GZip compression
-        match File::create(&path) {
-            Ok(file) => {
-                if let Err(e) = pumpkin_nbt::nbt_compress::write_gzip_compound_tag(data, file) {
-                    error!("Failed to write compressed player data for {uuid}: {e}");
-                    Err(PlayerDataError::Nbt(e.to_string()))
-                } else {
-                    debug!("Saved player data for {uuid} to disk");
-                    Ok(())
-                }
-            }
-            Err(e) => {
-                error!("Failed to create player data file for {uuid}: {e}");
-                Err(PlayerDataError::Io(e))
-            }
-        }
+        let temp = tempfile::NamedTempFile::new_in(&self.data_path).inspect_err(|e| {
+            error!("Failed to create temporary player data file for {uuid}: {e}");
+        })?;
+        pumpkin_nbt::nbt_compress::write_gzip_compound_tag(data, temp.as_file()).map_err(|e| {
+            error!("Failed to write compressed player data for {uuid}: {e}");
+            PlayerDataError::Nbt(e.to_string())
+        })?;
+        temp.as_file().sync_all()?;
+        temp.persist(path).map_err(|e| {
+            error!("Failed to replace player data file for {uuid}: {e}");
+            e.error
+        })?;
+        debug!("Saved player data for {uuid} to disk");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_player_save_preserves_last_complete_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = PlayerDataStorage::new(dir.path(), true);
+        let id = Uuid::new_v4();
+        let mut saved = NbtCompound::new();
+        saved.put_int("Score", 3);
+        storage.save_player_data(&id, saved.clone()).unwrap();
+
+        let mut invalid = NbtCompound::new();
+        invalid.put_string("Invalid", "x".repeat(usize::from(u16::MAX) + 1));
+        assert!(storage.save_player_data(&id, invalid).is_err());
+        assert_eq!(storage.load_player_data(&id).unwrap(), (true, saved));
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+
+        let mut updated = NbtCompound::new();
+        updated.put_int("Score", 4);
+        storage.save_player_data(&id, updated.clone()).unwrap();
+        assert_eq!(storage.load_player_data(&id).unwrap(), (true, updated));
     }
 }
