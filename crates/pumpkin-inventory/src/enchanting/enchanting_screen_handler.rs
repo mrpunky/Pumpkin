@@ -9,7 +9,7 @@ use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::screen::WindowType;
 use pumpkin_data::sound::Sound;
 use pumpkin_data::statistic::{CustomStatistic, StatisticCategory};
-use pumpkin_data::tag::{Enchantment as EnchantmentTag, Taggable};
+use pumpkin_data::tag::Enchantment as EnchantmentTag;
 use pumpkin_util::random::{RandomImpl, legacy_rand::LegacyRand};
 
 use crate::{
@@ -19,19 +19,13 @@ use crate::{
     window_property::{EnchantmentTable, WindowProperty},
 };
 
-struct LapisSlot(NormalSlot);
+struct EnchantingSlot(NormalSlot);
 
 fn is_lapis(stack: &ItemStack) -> bool {
     stack.item == &Item::LAPIS_LAZULI
 }
 
-impl LapisSlot {
-    fn new(inventory: Arc<dyn Inventory>) -> Self {
-        Self(NormalSlot::new(inventory, 1))
-    }
-}
-
-impl Slot for LapisSlot {
+impl Slot for EnchantingSlot {
     fn get_inventory(&self) -> Arc<dyn Inventory> {
         self.0.get_inventory()
     }
@@ -45,7 +39,15 @@ impl Slot for LapisSlot {
     }
 
     fn can_insert(&self, stack: &ItemStack) -> bool {
-        is_lapis(stack)
+        self.get_index() == 0 || is_lapis(stack)
+    }
+
+    fn get_max_item_count(&self) -> u8 {
+        if self.get_index() == 0 {
+            1
+        } else {
+            self.0.get_max_item_count()
+        }
     }
 
     fn mark_dirty(&self) {
@@ -82,8 +84,12 @@ impl EnchantingTableScreenHandler {
         };
 
         // Enchanting slots: 0 is item, 1 is lapis
-        handler.add_slot(Arc::new(NormalSlot::new(inventory.clone(), 0)));
-        handler.add_slot(Arc::new(LapisSlot::new(inventory.clone())));
+        for index in 0..2 {
+            handler.add_slot(Arc::new(EnchantingSlot(NormalSlot::new(
+                inventory.clone(),
+                index,
+            ))));
+        }
 
         let player_inventory: Arc<dyn Inventory> = player_inventory.clone();
         handler.add_player_slots(&player_inventory);
@@ -167,7 +173,7 @@ impl EnchantingTableScreenHandler {
 
         match slot {
             0 => (level / 3).max(1),
-            1 => (level * 2 / 3 + 7).max(1),
+            1 => level * 2 / 3 + 1,
             2 => level.max(b * 2).max(1),
             _ => 0,
         }
@@ -190,19 +196,22 @@ impl EnchantingTableScreenHandler {
             + random.next_bounded_i32(enchantability / 4 + 1)
             + random.next_bounded_i32(enchantability / 4 + 1);
         let bonus = (random.next_f32() + random.next_f32() - 1.0) * 0.15;
-        enchant_level = (enchant_level as f32 * (1.0 + bonus)).round() as i32;
+        enchant_level = (enchant_level as f32 + enchant_level as f32 * bonus).round() as i32;
         enchant_level = enchant_level.max(1);
 
         let mut available = Vec::new();
-        for enchant in Enchantment::all() {
-            if enchant.has_tag(&EnchantmentTag::MINECRAFT_IN_ENCHANTING_TABLE)
-                && enchant.can_enchant(item.item)
-            {
+        let is_book = item.item == &Item::BOOK;
+        for enchant in EnchantmentTag::MINECRAFT_IN_ENCHANTING_TABLE
+            .1
+            .iter()
+            .filter_map(|&id| Enchantment::from_id(id as u8))
+        {
+            if is_book || enchant.is_primary_item(item.item) {
                 for l in (1..=enchant.max_level).rev() {
                     if enchant_level >= enchant.min_cost.calculate(l)
                         && enchant_level <= enchant.max_cost.calculate(l)
                     {
-                        available.push((*enchant, l));
+                        available.push((enchant, l));
                         break;
                     }
                 }
@@ -234,7 +243,7 @@ impl EnchantingTableScreenHandler {
 
             // Add more?
             let mut current_level = enchant_level;
-            while random.next_bounded_i32(50) <= (current_level + 1) / 2 {
+            while random.next_bounded_i32(50) <= current_level {
                 available.retain(|(e, _)| {
                     for (se, _) in &result {
                         if !e.are_compatible(se) {
@@ -261,6 +270,9 @@ impl EnchantingTableScreenHandler {
             }
         }
 
+        if is_book && result.len() > 1 {
+            result.remove(random.next_bounded_i32(result.len() as i32) as usize);
+        }
         result
     }
 
@@ -299,6 +311,19 @@ impl EnchantingTableScreenHandler {
     }
 }
 
+fn enchant_stack(
+    mut stack: ItemStack,
+    enchantments: Vec<(&'static Enchantment, i32)>,
+) -> ItemStack {
+    if stack.item == &Item::BOOK {
+        stack = stack.transmute_copy(&Item::ENCHANTED_BOOK, 1);
+    }
+    for (enchantment, level) in enchantments {
+        stack.enchant(enchantment, level);
+    }
+    stack
+}
+
 impl ScreenHandler for EnchantingTableScreenHandler {
     fn as_any(&self) -> &dyn Any {
         self
@@ -334,7 +359,9 @@ impl ScreenHandler for EnchantingTableScreenHandler {
         }
 
         let level_req = self.level_requirements[id as usize];
-        if player.experience_level() < level_req && !player.is_creative() {
+        if level_req <= 0
+            || (!player.is_creative() && player.experience_level() < level_req.max(id + 1))
+        {
             return false;
         }
 
@@ -350,7 +377,7 @@ impl ScreenHandler for EnchantingTableScreenHandler {
         }
 
         // Perform enchantment
-        let mut item_stack = self.inventory.get_stack(0);
+        let item_stack = self.inventory.get_stack(0);
 
         if item_stack.is_empty() || item_stack.has_enchantments() {
             return false;
@@ -375,10 +402,8 @@ impl ScreenHandler for EnchantingTableScreenHandler {
             self.inventory.set_stack(1, lapis_stack);
         }
 
-        for (enchant, level) in enchantments {
-            item_stack.add_enchantment(enchant, level as u16);
-        }
-        self.inventory.set_stack(0, item_stack);
+        self.inventory
+            .set_stack(0, enchant_stack(item_stack, enchantments));
 
         // Update seed
         player.set_enchantment_seed(rand::random());
@@ -467,5 +492,72 @@ mod tests {
     fn lapis_slot_only_accepts_lapis_lazuli() {
         assert!(is_lapis(&ItemStack::new(1, &Item::LAPIS_LAZULI)));
         assert!(!is_lapis(&ItemStack::new(1, &Item::DIRT)));
+    }
+    #[test]
+    fn enchanting_matches_vanilla_book_and_sword_offers() {
+        use crate::{entity_equipment::EntityEquipment, inventory::SimpleInventory};
+        use pumpkin_data::data_component_impl::StoredEnchantmentsImpl;
+        use std::sync::Mutex;
+
+        let inventory: Arc<dyn Inventory> = Arc::new(SimpleInventory::new(2));
+        let player = Arc::new(PlayerInventory::new(
+            Arc::new(Mutex::new(EntityEquipment::new())),
+            Arc::default(),
+        ));
+        let table = EnchantingTableScreenHandler::new(1, &player, &inventory, 0, 15);
+        let input = &table.get_behaviour().slots[0];
+        assert_eq!(
+            input
+                .insert_stack(ItemStack::new(16, &Item::BOOK))
+                .item_count,
+            15
+        );
+        assert_eq!(input.get_stack().item_count, 1);
+
+        // Java 26.3, seed 0, 15 bookshelves.
+        let mut costs_random = LegacyRand::from_seed(0);
+        let costs: [i32; 3] =
+            core::array::from_fn(|slot| table.calculate_level_requirement(&mut costs_random, slot));
+        assert_eq!(costs, [8, 13, 30]);
+        let mut book = input.get_stack();
+        book.set_custom_name("Guide".to_owned());
+        let sword = ItemStack::new(1, &Item::DIAMOND_SWORD);
+        let names = |entries: &[(&'static Enchantment, i32)]| {
+            entries
+                .iter()
+                .map(|(enchantment, level)| (enchantment.registry_key, *level))
+                .collect::<Vec<_>>()
+        };
+        for (item, slot, expected) in [
+            (&book, 0, vec![("lunge", 1)]),
+            (&book, 1, vec![("smite", 2), ("sweeping_edge", 2)]),
+            (&book, 2, vec![("sharpness", 3)]),
+            (&sword, 0, vec![("smite", 1), ("unbreaking", 1)]),
+        ] {
+            let rolled = EnchantingTableScreenHandler::get_enchantment_list(
+                &mut table.create_enchantment_random(slot),
+                item,
+                costs[slot],
+            );
+            assert_eq!(names(&rolled), expected);
+            let result = enchant_stack(item.clone(), rolled);
+            if item.item == &Item::BOOK {
+                assert_eq!(result.item, &Item::ENCHANTED_BOOK);
+                assert_eq!(result.get_hover_name(), "Guide");
+                assert!(!result.has_enchantments());
+                assert_eq!(
+                    names(
+                        &result
+                            .get_data_component::<StoredEnchantmentsImpl>()
+                            .unwrap()
+                            .enchantment
+                    ),
+                    expected
+                );
+            } else {
+                assert_eq!(result.item, &Item::DIAMOND_SWORD);
+                assert!(result.has_enchantments());
+            }
+        }
     }
 }
