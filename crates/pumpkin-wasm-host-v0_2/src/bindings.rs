@@ -32,6 +32,7 @@ bindgen!({
         "pumpkin:plugin/player@0.2.0.[method]player.set-food-level": async | store | trappable,
         "pumpkin:plugin/player@0.2.0.[method]player.set-gamemode": async | store | trappable,
         "pumpkin:plugin/player@0.2.0.[method]player.set-permission-level": async | store | trappable,
+        "pumpkin:plugin/player@0.2.0.[method]player.refresh-commands": async | store | trappable,
         "pumpkin:plugin/player@0.2.0.[method]player.teleport": async | store | trappable,
         "pumpkin:plugin/player@0.2.0.[method]player.teleport-world": async | store | trappable,
         "pumpkin:plugin/player@0.2.0.[method]java-player.show-dialog": async | store | trappable,
