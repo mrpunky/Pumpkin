@@ -132,10 +132,10 @@ impl ExperienceOrbEntity {
     ) -> Vector3<f64> {
         if self.entity.is_submerged_in_water() {
             // Vanilla ExperienceOrb.setUnderwaterMovement also applies when the orb intersects a block.
-            let drag = f64::from(0.99_f32);
+            let drag = f64::from(0.99f32);
             velocity.x *= drag;
             velocity.z *= drag;
-            velocity.y = (velocity.y + f64::from(0.0005_f32)).min(f64::from(0.06_f32));
+            velocity.y = (velocity.y + f64::from(0.0005f32)).min(f64::from(0.06f32));
         } else if !no_physics {
             velocity.y -= self.get_gravity();
         }
@@ -452,15 +452,15 @@ mod tests {
         assert_eq!(
             submerged,
             Vector3::new(
-                0.5 * f64::from(0.99_f32),
-                f64::from(0.0005_f32),
-                -0.5 * f64::from(0.99_f32)
+                0.5 * f64::from(0.99f32),
+                f64::from(0.0005f32),
+                -0.5 * f64::from(0.99f32)
             )
         );
         let fast = Vector3::new(0.0, 0.2, 0.0);
         assert_eq!(
             orb.apply_water_movement_or_gravity(fast, true).y,
-            f64::from(0.06_f32)
+            f64::from(0.06f32)
         );
 
         orb.entity.set_pos(Vector3::new(4.5, 64.85, 4.5));
