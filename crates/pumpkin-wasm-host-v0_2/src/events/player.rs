@@ -831,7 +831,7 @@ impl ToFromWasmEvent for PlayerInteractEvent {
             player,
             action: to_wasm_interact_action(&self.action),
             clicked_pos: self.clicked_pos.map(to_wasm_block_position),
-            block: self.block.name.to_string(),
+            block: super::to_wasm_block_name(self.block),
             cancelled: self.cancelled,
         }
     }
@@ -1122,7 +1122,7 @@ impl ToFromWasmEvent
         Self::Wit {
             player,
             block_pos: to_wasm_block_position(self.block_pos),
-            bucket: self.bucket.clone(),
+            bucket: pumpkin_wasm_host_common::namespaced_registry_key(&self.bucket),
             cancelled: self.cancelled,
         }
     }
@@ -1150,7 +1150,7 @@ impl ToFromWasmEvent
         Self::Wit {
             player,
             block_pos: to_wasm_block_position(self.block_pos),
-            bucket: self.bucket.clone(),
+            bucket: pumpkin_wasm_host_common::namespaced_registry_key(&self.bucket),
             cancelled: self.cancelled,
         }
     }
@@ -1340,7 +1340,7 @@ impl ToFromWasmEvent for PlayerBucketEntityEvent {
         Self::Wit {
             player,
             entity_id: self.entity_id,
-            bucket_item: self.bucket_item.clone(),
+            bucket_item: pumpkin_wasm_host_common::namespaced_registry_key(&self.bucket_item),
             cancelled: self.cancelled,
         }
     }
