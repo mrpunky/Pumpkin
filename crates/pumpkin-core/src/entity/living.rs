@@ -4163,6 +4163,12 @@ impl LivingEntity {
             }
         }
 
+        if let Some(player) = caller.get_player()
+            && player.is_sleeping()
+        {
+            player.wake_up();
+        }
+
         // Vanilla parity: entities in FREEZE_HURTS_EXTRA_TYPES take 5x freezing damage.
         if damage_type == DamageType::FREEZE
             && self

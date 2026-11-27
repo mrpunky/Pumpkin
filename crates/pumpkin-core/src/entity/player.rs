@@ -9793,6 +9793,55 @@ mod tests {
     use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
     use uuid::Uuid;
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn damage_wakes_sleeping_players_before_death() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::{data::VanillaData, entity::EntityBase};
+        use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
+        use pumpkin_data::damage::DamageType;
+        use pumpkin_util::GameMode;
+
+        let directory = tempfile::tempdir()?;
+        let basic = BasicConfiguration {
+            default_level_name: directory.path().to_string_lossy().into_owned(),
+            allow_nether: false,
+            allow_end: false,
+            ..Default::default()
+        };
+        let mut advanced = AdvancedConfiguration::default();
+        advanced.networking.bedrock.online_mode = false;
+        advanced.networking.bedrock.authentication.enabled = false;
+        let server = Server::new(
+            basic,
+            advanced,
+            TelemetryConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            VanillaData::default(),
+            vec![],
+        )
+        .await?;
+        let world = server.worlds.load().first().cloned().ok_or("No world")?;
+        let bed = BlockPos::new(0, 100, 0);
+        let bot = server
+            .spawn_simulated_player(&world, "Sleeper", bed.to_centered_f64(), GameMode::Survival)
+            .await?;
+        let player = bot.player().as_ref();
+        player.sleep(bed);
+        assert!(player.damage(player, 1.0, DamageType::GENERIC));
+        assert!(!player.is_sleeping());
+        player.sleep(bed);
+        player.kill();
+        assert!(
+            player
+                .get_living_entity()
+                .is_some_and(|living| living.is_dead_or_dying())
+        );
+        assert!(!player.is_sleeping());
+        Ok(())
+    }
+
     #[test]
     fn bedrock_container_types_and_slots_map_consistently() {
         assert_eq!(
