@@ -205,7 +205,7 @@ impl Mob for CreeperEntity {
 
     fn mob_tick(&self, _caller: &dyn EntityBase) {
         let entity = &self.mob_entity.living_entity.entity;
-        if !entity.is_alive() {
+        if !self.mob_entity.living_entity.is_alive() {
             return;
         }
 
@@ -311,5 +311,39 @@ impl CreeperEntity {
 
     pub fn set_explosion_radius(&self, radius: i32) {
         self.explosion_radius.store(radius, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod fuse_tests {
+    use super::*;
+    use pumpkin_util::math::vector3::Vector3;
+
+    #[tokio::test]
+    async fn lethal_damage_stops_a_primed_creeper_before_detonation() {
+        let folder = tempfile::tempdir().unwrap();
+        let world = crate::entity::ai::test_support::world(&folder);
+        let creeper = CreeperEntity::new(Entity::new(
+            world,
+            Vector3::new(0.0, 64.0, 0.0),
+            &EntityType::CREEPER,
+        ));
+        creeper.ignited.store(true, Ordering::Relaxed);
+        creeper
+            .current_fuse_time
+            .store(DEFAULT_FUSE_TIME - 2, Ordering::Relaxed);
+        creeper.mob_tick(creeper.as_ref());
+        assert_eq!(
+            creeper.current_fuse_time.load(Ordering::Relaxed),
+            DEFAULT_FUSE_TIME - 1
+        );
+        creeper.mob_entity.living_entity.health.store(0.0);
+        assert!(creeper.get_entity().is_alive()); // The death animation is still playing.
+        creeper.mob_tick(creeper.as_ref());
+        assert_eq!(
+            creeper.current_fuse_time.load(Ordering::Relaxed),
+            DEFAULT_FUSE_TIME - 1
+        );
+        assert!(creeper.get_entity().is_alive());
     }
 }
