@@ -682,6 +682,42 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn refreshing_commands_sends_current_node_permissions_without_changing_op_level()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, server, player, peer) = test_server_and_player().await?;
+        let mut dispatcher = CommandDispatcher::default();
+        dispatcher.register(
+            command("op_only_cmd", "op")
+                .requires("minecraft:command.op")
+                .executes(NoopExecutor),
+        );
+        let level = player.permission_lvl.load();
+        let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(peer));
+        for granted in [false, true, false] {
+            server.permission_manager.set_permission(
+                player.gameprofile.id,
+                "minecraft:command.op",
+                granted,
+            );
+            player.refresh_commands(&server, &dispatcher);
+
+            let packet =
+                tokio::time::timeout(Duration::from_secs(10), decoder.get_raw_packet()).await??;
+            assert_eq!(packet.id, CCommands::to_id(CURRENT_MC_VERSION));
+            let mut cursor = &packet.payload[..];
+            assert_eq!(cursor.get_var_int()?.0, 2);
+            assert_eq!(cursor.get_u8()?, 0);
+            assert_eq!(cursor.get_var_int()?.0, i32::from(granted));
+            assert_eq!(player.permission_lvl.load(), level);
+        }
+        if let Some(client) = player.client.java() {
+            client.close();
+            client.await_tasks().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn command_preprocess_event_can_cancel_or_rewrite_commands()
     -> Result<(), Box<dyn std::error::Error>> {
         let (_dir, server, player, _peer) = test_server_and_player().await?;
