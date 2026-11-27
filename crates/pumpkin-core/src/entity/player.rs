@@ -7423,19 +7423,23 @@ impl Player {
             SlotActionType::PickupAll => ClickType::DoubleClick,
         };
 
+        let click_event = |clicked_item| {
+            InventoryClickEvent::new(
+                self,
+                window_type,
+                click_type,
+                slot,
+                raw_slot,
+                clicked_item,
+                cursor_item,
+                i32::from(hotbar_button),
+            )
+        };
+
         if i32::from(sync_id) != packet.sync_id.0 {
             send_cancellable_blocking! {{
                 server;
-                InventoryClickEvent::new(
-                    self,
-                    window_type,
-                    click_type,
-                    slot,
-                    raw_slot,
-                    None,
-                    cursor_item,
-                    i32::from(hotbar_button),
-                );
+                click_event(None);
                 'after: {}
                 'cancelled: {}
             }}
@@ -7443,6 +7447,11 @@ impl Player {
         }
 
         if self.gamemode.load() == GameMode::Spectator {
+            if can_use && is_slot_valid {
+                let mut event = click_event(clicked_item);
+                event.cancelled = true;
+                server.plugin_manager.fire_blocking(server, event);
+            }
             let screen_handler_arc = self
                 .current_screen_handler
                 .lock()
@@ -7485,16 +7494,7 @@ impl Player {
 
         send_cancellable_blocking! {{
             server;
-            InventoryClickEvent::new(
-                self,
-                window_type,
-                click_type,
-                slot,
-                raw_slot,
-                clicked_item.clone(),
-                cursor_item,
-                i32::from(hotbar_button),
-            );
+            click_event(clicked_item.clone());
             'after: {}
             'cancelled: {
                 cancel_screen();
@@ -9851,6 +9851,86 @@ mod tests {
         nbt.put("RootVehicle", NbtTag::Compound(root_vehicle));
 
         assert_eq!(read_root_vehicle(&nbt), Some(expected));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spectator_inventory_click_is_reported_but_never_applied()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{InventoryClickEvent, SClickSlot, SlotActionType};
+        use crate::{data::VanillaData, plugin::EventPriority};
+        use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
+        use pumpkin_data::{item::Item, item_stack::ItemStack};
+        use pumpkin_inventory::inventory::Inventory;
+        use pumpkin_protocol::codec::item_stack_seralizer::OptionalItemStackHash;
+        use pumpkin_util::GameMode;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Listener(AtomicUsize);
+        impl EventRwHandler<InventoryClickEvent> for Listener {
+            fn handle<'a>(
+                &'a self,
+                _: &'a Arc<Server>,
+                event: &'a mut InventoryClickEvent,
+            ) -> BoxFuture<'a, ()> {
+                Box::pin(async move {
+                    assert!(event.cancelled);
+                    assert_eq!(event.slot, 36);
+                    assert_eq!(event.clicked_item.as_ref().unwrap().item, &Item::DIAMOND);
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                    event.cancelled = false;
+                })
+            }
+        }
+        let folder = tempfile::tempdir()?;
+        let basic = BasicConfiguration {
+            default_level_name: folder.path().join("world").to_string_lossy().into_owned(),
+            allow_nether: false,
+            allow_end: false,
+            ..Default::default()
+        };
+        let mut advanced = AdvancedConfiguration::default();
+        advanced.networking.bedrock.online_mode = false;
+        let server = Server::new(
+            basic,
+            advanced,
+            TelemetryConfig::default(),
+            VanillaData::default(),
+            vec![],
+        )
+        .await?;
+        let world = server.worlds.load().first().cloned().ok_or("No world")?;
+        let bot = server
+            .spawn_simulated_player(
+                &world,
+                "Observer",
+                Vector3::new(0.0, 64.0, 0.0),
+                GameMode::Spectator,
+            )
+            .await?;
+        let player = bot.player();
+        player
+            .inventory
+            .set_stack(0, ItemStack::new(4, &Item::DIAMOND));
+        let listener = Arc::new(Listener(AtomicUsize::new(0)));
+        server
+            .plugin_manager
+            .register_blocking(listener.clone(), EventPriority::Normal, None);
+        player.on_slot_click(
+            SClickSlot {
+                sync_id: 0.into(),
+                revision: 0.into(),
+                slot: 36,
+                button: SClickSlot::BUTTON_LEFT,
+                mode: SlotActionType::Pickup,
+                length_of_array: 0.into(),
+                array_of_changed_slots: vec![],
+                carried_item: OptionalItemStackHash(None),
+            },
+            &server,
+        );
+        assert_eq!(listener.0.load(Ordering::Relaxed), 1);
+        assert_eq!(player.inventory.get_stack(0).item_count, 4);
+        Ok(())
     }
 
     struct TransferHandler;
