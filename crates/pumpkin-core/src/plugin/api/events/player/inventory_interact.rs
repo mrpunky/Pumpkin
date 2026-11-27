@@ -8,6 +8,7 @@ use pumpkin_macros::{Event, cancellable};
 use super::PlayerEvent;
 
 /// Event that is triggered when a player clicks in an inventory.
+/// Valid spectator clicks arrive cancelled. Uncancelling them cannot move items.
 #[cancellable]
 #[derive(Event, Clone)]
 pub struct InventoryClickEvent {
